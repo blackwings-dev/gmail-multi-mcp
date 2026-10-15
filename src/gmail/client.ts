@@ -5,6 +5,11 @@
  * works with the clean types from `./types.js`.
  */
 
+import { createHash } from 'node:crypto';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
+
 import { gmail as gmailApi, type gmail_v1 } from '@googleapis/gmail';
 import { GMAIL_SCOPES } from '../auth/oauth.js';
 import { mapGoogleError } from '../core/errors.js';
@@ -12,6 +17,7 @@ import { AccountClientCache } from '../core/google-client.js';
 import type {
   AccountId,
   AttachmentInfo,
+  DownloadedAttachment,
   DraftResult,
   EmailMessage,
   EmailSummary,
@@ -566,4 +572,154 @@ export function trashMessage(reference: AccountId, messageId: string): Promise<T
 /** Takes a message back out of the bin, restoring its previous labels. */
 export function untrashMessage(reference: AccountId, messageId: string): Promise<TrashResult> {
   return setTrashed(reference, messageId, false);
+}
+
+// ---------------------------------------------------------------------------
+// Attachments
+// ---------------------------------------------------------------------------
+
+/** Gmail caps a message at 25 MB, so anything above this is not a real attachment. */
+const MAX_ATTACHMENT_BYTES = 30 * 1024 * 1024;
+
+/** Where attachments land when the caller does not say: one folder, outside any project. */
+export const DEFAULT_ATTACHMENT_DIR = join(tmpdir(), 'gmail-multi-mcp', 'attachments');
+
+interface AttachmentPart {
+  filename: string;
+  mimeType: string;
+  attachmentId: string | null;
+  /** Small attachments come inline in the message instead of behind an attachment id. */
+  inlineData: string | null;
+}
+
+function collectAttachmentParts(part: gmail_v1.Schema$MessagePart | undefined, out: AttachmentPart[]): void {
+  if (!part) return;
+  if ((part.filename ?? '').length > 0) {
+    out.push({
+      filename: part.filename ?? '',
+      mimeType: part.mimeType || 'application/octet-stream',
+      attachmentId: part.body?.attachmentId ?? null,
+      inlineData: part.body?.data ?? null,
+    });
+  }
+  for (const child of part.parts ?? []) collectAttachmentParts(child, out);
+}
+
+/**
+ * Turns a sender-supplied name into one that is safe to write: no directories,
+ * no characters Windows refuses, no leading or trailing dots. The sender
+ * controls this string, so it is treated as hostile.
+ */
+export function safeFilename(name: string): string {
+  const cleaned = basename(name.replace(/\\/g, '/'))
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
+    .replace(/^[.\s]+/, '')
+    .replace(/[.\s]+$/, '')
+    .slice(0, 180);
+  return cleaned.length > 0 ? cleaned : 'attachment';
+}
+
+/** Writes without ever overwriting: `factura.pdf`, then `factura (2).pdf`, and so on. */
+async function writeUnique(dir: string, name: string, data: Buffer): Promise<string> {
+  const dot = name.lastIndexOf('.');
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : '';
+  for (let n = 1; n < 1000; n++) {
+    const candidate = join(dir, n === 1 ? name : `${stem} (${n})${ext}`);
+    try {
+      await writeFile(candidate, data, { flag: 'wx' });
+      return candidate;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+  }
+  throw new GmailMcpError('API_ERROR', `Too many files called "${name}" in ${dir}.`);
+}
+
+/**
+ * Downloads one attachment to disk and reports where it went.
+ *
+ * Attachments are picked by `filename` because Gmail hands out a different
+ * `attachmentId` every time a message is read, so an id from an earlier
+ * `read_message` may no longer match. An id is accepted too, for the rare
+ * message carrying two attachments with the same name.
+ */
+export async function downloadAttachment(
+  reference: AccountId,
+  messageId: string,
+  options: { filename?: string; attachmentId?: string; saveDir?: string },
+): Promise<DownloadedAttachment> {
+  const { filename, attachmentId, saveDir } = options;
+  if (!filename && !attachmentId) {
+    throw new GmailMcpError('INVALID_ARGUMENT', 'Give either "filename" or "attachment_id".');
+  }
+  const { email, api } = await gmailFor(reference);
+
+  const parts: AttachmentPart[] = [];
+  try {
+    const response = await api.users.messages.get({ userId: 'me', id: messageId, format: 'full' });
+    collectAttachmentParts(response.data.payload ?? undefined, parts);
+  } catch (error) {
+    throw mapGmailError(error, email);
+  }
+
+  let matches = attachmentId
+    ? parts.filter((p) => p.attachmentId === attachmentId)
+    : parts.filter((p) => p.filename === filename);
+  if (matches.length === 0 && filename && !attachmentId) {
+    const wanted = filename.toLowerCase();
+    matches = parts.filter((p) => p.filename.toLowerCase() === wanted);
+  }
+  if (matches.length === 0) {
+    const available = parts.map((p) => p.filename).join(', ') || 'none';
+    throw new GmailMcpError(
+      'NOT_FOUND',
+      `No such attachment in message ${messageId}. Attachments: ${available}.`,
+      email,
+    );
+  }
+  if (matches.length > 1) {
+    throw new GmailMcpError(
+      'INVALID_ARGUMENT',
+      `${matches.length} attachments are called "${filename}". Pass attachment_id (from read_message) to choose one.`,
+      email,
+    );
+  }
+  const part = matches[0]!;
+
+  let encoded = part.inlineData;
+  if (!encoded) {
+    if (!part.attachmentId) {
+      throw new GmailMcpError('NOT_FOUND', `"${part.filename}" has no downloadable content.`, email);
+    }
+    try {
+      const response = await api.users.messages.attachments.get({
+        userId: 'me',
+        messageId,
+        id: part.attachmentId,
+      });
+      encoded = response.data.data ?? '';
+    } catch (error) {
+      throw mapGmailError(error, email);
+    }
+  }
+
+  const data = Buffer.from(encoded, 'base64url');
+  if (data.length > MAX_ATTACHMENT_BYTES) {
+    throw new GmailMcpError('INVALID_ARGUMENT', `"${part.filename}" is larger than 30 MB.`, email);
+  }
+
+  const dir = resolve(saveDir ?? DEFAULT_ATTACHMENT_DIR);
+  await mkdir(dir, { recursive: true });
+  const savedTo = await writeUnique(dir, safeFilename(part.filename), data);
+
+  return {
+    account: email,
+    messageId,
+    filename: part.filename,
+    savedTo,
+    mimeType: part.mimeType,
+    sizeBytes: data.length,
+    sha256: createHash('sha256').update(data).digest('hex'),
+  };
 }

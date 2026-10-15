@@ -17,6 +17,7 @@ import { z } from 'zod';
 import { readConfig, readTokens } from './auth/token-store.js';
 import {
   createDraft,
+  downloadAttachment,
   fetchMessage,
   fetchThread,
   labelMessage,
@@ -446,6 +447,61 @@ export function createMcpServer(): McpServer {
     },
     guard(async ({ message_id, account }: { message_id: string; account: string }) =>
       ok(await fetchMessage(account, message_id)),
+    ),
+  );
+
+  // --- download_attachment -------------------------------------------------
+  server.registerTool(
+    'download_attachment',
+    {
+      title: 'Download an attachment',
+      description:
+        'Save one attachment of a message to disk and return where it went, its size and ' +
+        'its SHA-256. The content is not returned: open the saved file if you need it. ' +
+        'Pick the attachment by "filename" (as read_message lists it); use "attachment_id" ' +
+        'only when two attachments share a name. Never overwrites: a taken name gets " (2)".',
+      inputSchema: {
+        message_id: z.string().min(1).describe('Message id, as returned by search_emails.'),
+        account: accountArg,
+        filename: z.string().min(1).optional().describe('Attachment file name, as read_message lists it.'),
+        attachment_id: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Attachment id from read_message. Only needed when two attachments share a name.'),
+        save_dir: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Folder to save into. Defaults to a gmail-multi-mcp folder in the system temp directory.'),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    },
+    guard(
+      async ({
+        message_id,
+        account,
+        filename,
+        attachment_id,
+        save_dir,
+      }: {
+        message_id: string;
+        account: string;
+        filename?: string;
+        attachment_id?: string;
+        save_dir?: string;
+      }) => {
+        const options: { filename?: string; attachmentId?: string; saveDir?: string } = {};
+        if (filename !== undefined) options.filename = filename;
+        if (attachment_id !== undefined) options.attachmentId = attachment_id;
+        if (save_dir !== undefined) options.saveDir = save_dir;
+        return ok(await downloadAttachment(account, message_id, options));
+      },
     ),
   );
 
