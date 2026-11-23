@@ -284,6 +284,33 @@ export async function resolveSender(
   return name ? `${encodeHeader(name)} <${address}>` : address;
 }
 
+/** A readable plain-text version of an HTML body, for the text/plain part of multipart/alternative. */
+export function htmlToPlainAlternative(html: string): string {
+  return html
+    .replace(/<(style|script|head)[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<a\s[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, (_m, href: string, text: string) => {
+      const label = text.replace(/<[^>]+>/g, '').trim();
+      return label && label !== href ? `${label} (${href})` : href;
+    })
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|h[1-6]|li|tr|table)>/gi, '\n\n')
+    .replace(/<li[^>]*>/gi, '- ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function base64Part(text: string): string {
+  return Buffer.from(text, 'utf8').toString('base64').replace(/(.{76})/g, '$1\r\n');
+}
+
 export function buildRawMessage(from: AccountId, message: OutgoingMessage): string {
   if (message.to.length === 0) {
     throw new GmailMcpError('INVALID_ARGUMENT', 'At least one "to" recipient is required.');
@@ -309,14 +336,25 @@ export function buildRawMessage(from: AccountId, message: OutgoingMessage): stri
   if (message.references) headers.push(`References: ${sanitizeHeaderValue(message.references)}`);
 
   headers.push('MIME-Version: 1.0');
+
+  if (message.isHtml === true) {
+    // multipart/alternative: text first, HTML last (clients show the last part they can render).
+    const boundary = `=_alt_${Buffer.from(message.subject + message.body.length).toString('hex').slice(0, 24)}_${message.body.length}`;
+    const text = message.textBody && message.textBody.trim() !== '' ? message.textBody : htmlToPlainAlternative(message.body);
+    headers.push(`Content-Type: multipart/alternative; boundary="${boundary}"`);
+    const parts = [
+      `--${boundary}\r\nContent-Type: text/plain; charset="UTF-8"\r\nContent-Transfer-Encoding: base64\r\n\r\n${base64Part(text)}`,
+      `--${boundary}\r\nContent-Type: text/html; charset="UTF-8"\r\nContent-Transfer-Encoding: base64\r\n\r\n${base64Part(message.body)}`,
+      `--${boundary}--`,
+    ];
+    const raw = `${headers.join('\r\n')}\r\n\r\n${parts.join('\r\n')}\r\n`;
+    return Buffer.from(raw, 'utf8').toString('base64url');
+  }
+
   headers.push(`Content-Type: ${contentType}; charset="UTF-8"`);
   headers.push('Content-Transfer-Encoding: base64');
-
-  const body = Buffer.from(message.body, 'utf8').toString('base64');
   // Gmail accepts long base64 lines, but wrapping keeps the message RFC-clean.
-  const wrapped = body.replace(/(.{76})/g, '$1\r\n');
-
-  const raw = `${headers.join('\r\n')}\r\n\r\n${wrapped}`;
+  const raw = `${headers.join('\r\n')}\r\n\r\n${base64Part(message.body)}`;
   return Buffer.from(raw, 'utf8').toString('base64url');
 }
 

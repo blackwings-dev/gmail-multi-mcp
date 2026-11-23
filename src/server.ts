@@ -219,9 +219,19 @@ const fromArg = z
       'as "alias@domain" or "Name <alias@domain>". Rejected if Gmail does not list it as verified for that account.',
   );
 
+const textBodyArg = z
+  .string()
+  .min(1)
+  .optional()
+  .describe(
+    'Only with is_html: the plain-text alternative. HTML is always sent as multipart/alternative; ' +
+      'if this is omitted the text part is derived from the HTML.',
+  );
+
 const composeArgs = {
   account: accountArg,
   from: fromArg,
+  text_body: textBodyArg,
   to: z.array(z.string().min(1)).min(1).describe('Recipients. Plain addresses or "Name <a@b.c>".'),
   subject: z.string().describe('Subject line. Non-ASCII is encoded automatically.'),
   body: bodyArg,
@@ -237,6 +247,7 @@ const composeArgs = {
 interface ComposeArgs {
   account: string;
   from?: string;
+  text_body?: string;
   to: string[];
   subject: string;
   body: string;
@@ -253,6 +264,7 @@ function toOutgoing(args: ComposeArgs): OutgoingMessage {
   if (args.is_html === true) message.isHtml = true;
   if (args.thread_id) message.threadId = args.thread_id;
   if (args.from) message.from = args.from;
+  if (args.text_body) message.textBody = args.text_body;
   return message;
 }
 

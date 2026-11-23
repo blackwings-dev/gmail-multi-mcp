@@ -285,6 +285,41 @@ test('create_draft honours "from" as well', async () => {
   assert.match(raw, /^From: Press Office <press@example\.org>\r\n/);
 });
 
+test('an HTML message goes out as multipart/alternative with a text part derived from it', async () => {
+  h = await startHarness([on('POST', '/gmail/v1/users/me/messages/send', () => ({ body: { id: 's1', threadId: 't' } }))]);
+  await h.call('send_message', {
+    account: ALICE,
+    to: ['ana@cliente.es'],
+    subject: 'Hola',
+    body: '<html><head><style>p{color:red}</style></head><body><p>Hola <b>Ana</b></p><p><a href="https://example.org/x">Ver ficha</a></p></body></html>',
+    is_html: true,
+  });
+  const [req] = sent('POST', /\/messages\/send$/);
+  assert.ok(req);
+  const raw = decodeRaw((req.json as { raw: string }).raw);
+  const boundary = /Content-Type: multipart\/alternative; boundary="([^"]+)"/.exec(raw)?.[1];
+  assert.ok(boundary, 'multipart/alternative header');
+  const parts = raw.split(`--${boundary}`).slice(1, -1);
+  assert.equal(parts.length, 2);
+  assert.match(parts[0] ?? '', /Content-Type: text\/plain/);
+  assert.match(parts[1] ?? '', /Content-Type: text\/html/);
+  const decode = (part: string) => Buffer.from((part.split('\r\n\r\n')[1] ?? '').replace(/\r\n/g, ''), 'base64').toString('utf8');
+  const text = decode(parts[0] ?? '');
+  assert.match(text, /Hola Ana/);
+  assert.match(text, /Ver ficha \(https:\/\/example\.org\/x\)/);
+  assert.doesNotMatch(text, /color:red|<p>/);
+  assert.match(decode(parts[1] ?? ''), /<b>Ana<\/b>/);
+});
+
+test('an HTML message uses the given text_body as its plain-text part', async () => {
+  h = await startHarness([on('POST', '/gmail/v1/users/me/messages/send', () => ({ body: { id: 's1', threadId: 't' } }))]);
+  await h.call('send_message', { account: ALICE, to: ['ana@cliente.es'], subject: 'Hola', body: '<p>HTML</p>', is_html: true, text_body: 'Texto propio' });
+  const [req] = sent('POST', /\/messages\/send$/);
+  assert.ok(req);
+  const raw = decodeRaw((req.json as { raw: string }).raw);
+  assert.ok(raw.includes(Buffer.from('Texto propio', 'utf8').toString('base64')));
+});
+
 test('send_message rejects an empty recipient list before contacting Gmail', async () => {
   h = await startHarness([]);
   const { isError } = await h.call('send_message', { account: ALICE, to: [], subject: 's', body: 'b' });

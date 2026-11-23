@@ -217,4 +217,10 @@ export interface OutgoingMessage {
   inReplyTo?: string;
   references?: string;
   isHtml?: boolean;
+  /**
+   * Plain-text alternative for an HTML body. HTML mail is always sent as multipart/alternative with a
+   * text part (HTML-only mail scores worse with spam filters); when this is omitted the text part is
+   * derived from the HTML.
+   */
+  textBody?: string;
 }
