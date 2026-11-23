@@ -241,6 +241,43 @@ function sanitizeHeaderValue(value: string): string {
   return value.replace(/[\r\n]+/g, ' ').trim();
 }
 
+/**
+ * The From header for an outgoing message. Without `requested`, the account address (unchanged behaviour).
+ * With it, the address must be the account itself or one of its "Send mail as" aliases that Gmail lists as
+ * verified: anything else is refused before Gmail's send endpoint is called, so the tool cannot forge a
+ * sender. Gmail signs mail from a verified alias exactly as when the user picks it in the web UI.
+ */
+export async function resolveSender(
+  api: gmail_v1.Gmail,
+  account: AccountId,
+  requested: string | undefined,
+): Promise<string> {
+  if (requested === undefined || requested.trim() === '') return account;
+  const clean = sanitizeHeaderValue(requested);
+  const angle = /^(.*)<([^<>\s]+@[^<>\s]+)>$/.exec(clean);
+  const address = (angle ? (angle[2] ?? '') : clean).trim().toLowerCase();
+  const givenName = angle ? (angle[1] ?? '').trim().replace(/^"|"$/g, '') : '';
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(address)) {
+    throw new GmailMcpError('INVALID_ARGUMENT', `"from" is not an email address: ${clean}`, account);
+  }
+  const response = await api.users.settings.sendAs.list({ userId: 'me' });
+  const aliases = response.data.sendAs ?? [];
+  const usable = aliases.filter(
+    (a) => typeof a.sendAsEmail === 'string' && (a.isPrimary === true || a.verificationStatus === 'accepted'),
+  );
+  const match = usable.find((a) => (a.sendAsEmail ?? '').toLowerCase() === address);
+  if (!match) {
+    const allowed = usable.map((a) => a.sendAsEmail).join(', ') || account;
+    throw new GmailMcpError(
+      'INVALID_ARGUMENT',
+      `"${address}" is not a verified "Send mail as" address of ${account}. Allowed: ${allowed}.`,
+      account,
+    );
+  }
+  const name = givenName || (match.displayName ?? '').trim();
+  return name ? `${encodeHeader(name)} <${address}>` : address;
+}
+
 export function buildRawMessage(from: AccountId, message: OutgoingMessage): string {
   if (message.to.length === 0) {
     throw new GmailMcpError('INVALID_ARGUMENT', 'At least one "to" recipient is required.');
@@ -405,7 +442,7 @@ export async function createDraft(
 ): Promise<DraftResult> {
   const { email, api } = await gmailFor(reference);
   try {
-    const raw = buildRawMessage(email, message);
+    const raw = buildRawMessage(await resolveSender(api, email, message.from), message);
     const response = await api.users.drafts.create({
       userId: 'me',
       requestBody: {
@@ -429,7 +466,7 @@ export async function sendMessage(
 ): Promise<SendResult> {
   const { email, api } = await gmailFor(reference);
   try {
-    const raw = buildRawMessage(email, message);
+    const raw = buildRawMessage(await resolveSender(api, email, message.from), message);
     const response = await api.users.messages.send({
       userId: 'me',
       requestBody: message.threadId ? { raw, threadId: message.threadId } : { raw },
@@ -456,7 +493,7 @@ export async function replyToMessage(
   reference: AccountId,
   messageId: string,
   body: string,
-  options: { replyAll?: boolean; isHtml?: boolean } = {},
+  options: { replyAll?: boolean; isHtml?: boolean; from?: string } = {},
 ): Promise<SendResult> {
   const original = await fetchMessage(reference, messageId);
 
@@ -487,6 +524,7 @@ export async function replyToMessage(
   if (original.messageIdHeader) outgoing.inReplyTo = original.messageIdHeader;
   if (references) outgoing.references = references;
   if (options.isHtml === true) outgoing.isHtml = true;
+  if (options.from !== undefined) outgoing.from = options.from;
 
   return sendMessage(reference, outgoing);
 }

@@ -188,6 +188,11 @@ export interface DraftResult {
 
 /** Payload shared by `create_draft`, `send_message` and `reply`. */
 export interface OutgoingMessage {
+  /**
+   * Send as one of the account's verified "Send mail as" aliases instead of the account address.
+   * A plain address ("press@x.com") or "Name <press@x.com>". Rejected unless Gmail lists it as verified.
+   */
+  from?: string;
   to: string[];
   cc?: string[];
   bcc?: string[];

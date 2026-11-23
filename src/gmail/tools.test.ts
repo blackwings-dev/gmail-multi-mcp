@@ -222,6 +222,65 @@ test('send_message cannot be used to smuggle extra headers through the subject o
   assert.doesNotMatch(headers, /^Bcc:/m, 'no injected header line');
 });
 
+const SEND_AS = on('GET', '/gmail/v1/users/me/settings/sendAs', () => ({
+  body: {
+    sendAs: [
+      { sendAsEmail: ALICE, isPrimary: true, displayName: 'Alice' },
+      { sendAsEmail: 'press@example.org', displayName: 'Press Office', verificationStatus: 'accepted' },
+      { sendAsEmail: 'pending@example.org', displayName: 'Pending', verificationStatus: 'pending' },
+    ],
+  },
+}));
+
+test('send_message can send from a verified "Send mail as" alias, with its display name', async () => {
+  h = await startHarness([SEND_AS, on('POST', '/gmail/v1/users/me/messages/send', () => ({ body: { id: 's1', threadId: 't' } }))]);
+  const { isError } = await h.call('send_message', { account: ALICE, from: 'Press@Example.org', to: ['ana@cliente.es'], subject: 'Hola', body: 'x' });
+  assert.equal(isError, false);
+  const [req] = sent('POST', /\/messages\/send$/);
+  assert.ok(req);
+  const raw = decodeRaw((req.json as { raw: string }).raw);
+  assert.match(raw, /^From: Press Office <press@example\.org>\r\n/);
+});
+
+test('send_message keeps a display name given in "from" and encodes it when it is not ASCII', async () => {
+  h = await startHarness([SEND_AS, on('POST', '/gmail/v1/users/me/messages/send', () => ({ body: { id: 's1', threadId: 't' } }))]);
+  await h.call('send_message', { account: ALICE, from: 'Vicente Bonillo · Prensa <press@example.org>', to: ['ana@cliente.es'], subject: 'Hola', body: 'x' });
+  const [req] = sent('POST', /\/messages\/send$/);
+  assert.ok(req);
+  const from = /^From: (.*)\r\n/.exec(decodeRaw((req.json as { raw: string }).raw))?.[1] ?? '';
+  assert.match(from, /^=\?UTF-8\?B\?[A-Za-z0-9+/=]+\?= <press@example\.org>$/);
+  const encoded = /=\?UTF-8\?B\?([^?]+)\?=/.exec(from)?.[1] ?? '';
+  assert.equal(Buffer.from(encoded, 'base64').toString('utf8'), 'Vicente Bonillo · Prensa');
+});
+
+test('send_message refuses an alias that is not verified, or not the account\'s, without sending', async () => {
+  h = await startHarness([SEND_AS, on('POST', '/gmail/v1/users/me/messages/send', () => ({ body: { id: 's1', threadId: 't' } }))]);
+  for (const from of ['pending@example.org', 'ceo@other-company.com', 'not-an-address', 'press@example.org\r\nBcc: spy@evil.example']) {
+    const { isError } = await h.call('send_message', { account: ALICE, from, to: ['ana@cliente.es'], subject: 'Hola', body: 'x' });
+    assert.equal(isError, true, from);
+  }
+  assert.equal(sent('POST', /\/messages\/send$/).length, 0);
+});
+
+test('send_message without "from" does not ask Gmail for aliases and sends as the account', async () => {
+  h = await startHarness([on('POST', '/gmail/v1/users/me/messages/send', () => ({ body: { id: 's1', threadId: 't' } }))]);
+  await h.call('send_message', { account: ALICE, to: ['ana@cliente.es'], subject: 'Hola', body: 'x' });
+  assert.equal(sent('GET', /\/settings\/sendAs$/).length, 0);
+  const [req] = sent('POST', /\/messages\/send$/);
+  assert.ok(req);
+  assert.match(decodeRaw((req.json as { raw: string }).raw), /^From: alice@example\.com\r\n/);
+});
+
+test('create_draft honours "from" as well', async () => {
+  h = await startHarness([SEND_AS, on('POST', '/gmail/v1/users/me/drafts', () => ({ body: { id: 'd1', message: { id: 'm1', threadId: 't1' } } }))]);
+  const { isError } = await h.call('create_draft', { account: ALICE, from: 'press@example.org', to: ['ana@cliente.es'], subject: 'Hola', body: 'x' });
+  assert.equal(isError, false);
+  const [req] = sent('POST', /\/drafts$/);
+  assert.ok(req);
+  const raw = decodeRaw((req.json as { message: { raw: string } }).message.raw);
+  assert.match(raw, /^From: Press Office <press@example\.org>\r\n/);
+});
+
 test('send_message rejects an empty recipient list before contacting Gmail', async () => {
   h = await startHarness([]);
   const { isError } = await h.call('send_message', { account: ALICE, to: [], subject: 's', body: 'b' });

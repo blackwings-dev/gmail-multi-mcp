@@ -209,8 +209,18 @@ function toContactWrite(args: ContactArgs): ContactWriteRequest {
   };
 }
 
+const fromArg = z
+  .string()
+  .min(1)
+  .optional()
+  .describe(
+    'Send as one of the account\'s verified "Send mail as" aliases instead of the account address, ' +
+      'as "alias@domain" or "Name <alias@domain>". Rejected if Gmail does not list it as verified for that account.',
+  );
+
 const composeArgs = {
   account: accountArg,
+  from: fromArg,
   to: z.array(z.string().min(1)).min(1).describe('Recipients. Plain addresses or "Name <a@b.c>".'),
   subject: z.string().describe('Subject line. Non-ASCII is encoded automatically.'),
   body: bodyArg,
@@ -225,6 +235,7 @@ const composeArgs = {
 
 interface ComposeArgs {
   account: string;
+  from?: string;
   to: string[];
   subject: string;
   body: string;
@@ -240,6 +251,7 @@ function toOutgoing(args: ComposeArgs): OutgoingMessage {
   if (args.bcc && args.bcc.length > 0) message.bcc = args.bcc;
   if (args.is_html === true) message.isHtml = true;
   if (args.thread_id) message.threadId = args.thread_id;
+  if (args.from) message.from = args.from;
   return message;
 }
 
@@ -486,6 +498,7 @@ export function createMcpServer(): McpServer {
           .optional()
           .describe('Also copy everyone in the original Cc. Defaults to false.'),
         is_html: z.boolean().optional().describe('Send the body as text/html.'),
+        from: fromArg,
       },
       annotations: {
         readOnlyHint: false,
@@ -501,16 +514,19 @@ export function createMcpServer(): McpServer {
         body,
         reply_all,
         is_html,
+        from,
       }: {
         account: string;
         message_id: string;
         body: string;
         reply_all?: boolean;
         is_html?: boolean;
+        from?: string;
       }) => {
-        const options: { replyAll?: boolean; isHtml?: boolean } = {};
+        const options: { replyAll?: boolean; isHtml?: boolean; from?: string } = {};
         if (reply_all !== undefined) options.replyAll = reply_all;
         if (is_html !== undefined) options.isHtml = is_html;
+        if (from !== undefined) options.from = from;
         return ok(await replyToMessage(account, message_id, body, options));
       },
     ),
