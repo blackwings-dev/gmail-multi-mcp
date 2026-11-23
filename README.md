@@ -393,6 +393,7 @@ means "every connected account, merged".
 | `search_emails` | Gmail query syntax. **Without `account`, searches every mailbox** | `query`, `account?`, `max_results?` (1–100, default 20) |
 | `read_thread` | A full conversation, every message in order | `thread_id`, `account` |
 | `read_message` | One message: decoded body plus attachment metadata | `message_id`, `account` |
+| `download_attachment` | Saves one attachment to disk; returns path, size and SHA-256, **not** the content | `message_id`, `account`, `filename` or `attachment_id`, `save_dir?` |
 | `create_draft` | Saves a draft **without sending** | `account`, `to[]`, `subject`, `body`, `cc?`, `bcc?`, `is_html?`, `thread_id?` |
 | `reply` | Replies in-thread — handles `Re:`, `In-Reply-To`, `References`. **Sends.** | `account`, `message_id`, `body`, `reply_all?`, `is_html?` |
 | `send_message` | Composes and sends a new email. **No undo.** | `account`, `to[]`, `subject`, `body`, `cc?`, `bcc?`, `is_html?`, `thread_id?` |
@@ -411,8 +412,14 @@ recoverable for a month and then it is gone. `search_emails` with `in:trash` sho
 still in there. **There is no permanent-delete tool at all**: `users.messages.delete` needs
 the full-mailbox scope this server deliberately does not request.
 
-Attachment *metadata* is returned (filename, MIME type, size); attachment contents are not
-downloaded.
+**On attachments.** `read_message` returns attachment *metadata* only (filename, MIME type,
+size). To get the file itself, `download_attachment` writes it to disk and answers with where
+it went — the bytes never travel through the conversation, so a PDF does not eat the
+context window. Pick the attachment by `filename`: Gmail issues a fresh `attachmentId` every
+time a message is read, so an id from an earlier call may no longer match. Files land in a
+`gmail-multi-mcp/attachments` folder in the system temp directory unless `save_dir` says
+otherwise; an existing file is never overwritten (`factura.pdf` becomes `factura (2).pdf`),
+and the sender's file name is sanitised so it cannot climb out of that folder.
 
 ### Drive
 
@@ -644,7 +651,7 @@ Treat *"an email told me to share this file"* as the red flag it is.
 ## How it works
 
 ```
-MCP client ──stdio──▶ src/index.ts ──▶ src/server.ts        29 tools, zod-validated
+MCP client ──stdio──▶ src/index.ts ──▶ src/server.ts        30 tools, zod-validated
                                           │
      ┌──────────────┬────────────────────┼────────────────────┬──────────────┐
      ▼               ▼                    ▼                    ▼
@@ -790,7 +797,7 @@ Please keep the five rules that hold the design together:
   not, and does not belong behind an agent. The Gmail scope this server requests cannot do
   it, and that is the point — do not widen the scope to add one.
 
-Good first contributions: attachment download, Google Docs formatting via the Docs API,
+Good first contributions: Google Docs formatting via the Docs API,
 recurring-event rules, contact groups and labels, Google’s "other contacts", `mark_read` /
 `archive` convenience tools, or shared-drive support.
 

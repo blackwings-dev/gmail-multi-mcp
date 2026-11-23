@@ -172,6 +172,19 @@ export interface TrashResult {
   date: string | null;
 }
 
+/** What `download_attachment` wrote to disk. The content itself is never returned. */
+export interface DownloadedAttachment {
+  account: AccountId;
+  messageId: string;
+  /** The name the sender gave the file. */
+  filename: string;
+  /** Absolute path it was saved to. Differs from `filename` when that name was taken or unsafe. */
+  savedTo: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
 export interface SendResult {
   account: AccountId;
   id: string;
