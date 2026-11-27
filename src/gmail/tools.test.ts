@@ -8,7 +8,7 @@
 
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
@@ -600,4 +600,53 @@ test('download_attachment without a filename or an id is refused before any requ
   const { isError } = await h.call('download_attachment', { account: ALICE, message_id: 'm1' });
   assert.equal(isError, true);
   assert.equal(requests.length, 0);
+});
+
+test('send_message attaches local files as multipart/mixed, with accents in the file name', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'gmm-att-'));
+  try {
+    const pdf = join(dir, 'Presupuesto ñandú.pdf');
+    await writeFile(pdf, Buffer.from('%PDF-1.4 prueba'));
+    const csv = join(dir, 'datos.csv');
+    await writeFile(csv, 'a,b\n1,2\n');
+    h = await startHarness([on('POST', '/gmail/v1/users/me/messages/send', () => ({ body: { id: 's1', threadId: 't' } }))]);
+    const { isError } = await h.call('send_message', {
+      account: ALICE,
+      to: ['ana@cliente.es'],
+      subject: 'Con adjuntos',
+      body: '<p>Hola</p>',
+      is_html: true,
+      attachments: [{ path: pdf }, { path: csv, filename: 'informe.csv' }],
+    });
+    assert.equal(isError, false);
+    const [req] = sent('POST', /\/messages\/send$/);
+    assert.ok(req);
+    const raw = decodeRaw((req.json as { raw: string }).raw);
+    const boundary = /\r\nContent-Type: multipart\/mixed; boundary="([^"]+)"/.exec(raw)?.[1];
+    assert.ok(boundary, 'multipart/mixed header');
+    const parts = raw.split(`--${boundary}`).slice(1, -1);
+    assert.equal(parts.length, 3);
+    assert.match(parts[0] ?? '', /Content-Type: multipart\/alternative/);
+    assert.match(parts[1] ?? '', /Content-Type: application\/pdf/);
+    assert.match(parts[1] ?? '', /filename\*=UTF-8''Presupuesto%20%C3%B1and%C3%BA\.pdf/);
+    const pdfData = (parts[1] ?? '').split('\r\n\r\n')[1] ?? '';
+    assert.equal(Buffer.from(pdfData.replace(/\r\n/g, ''), 'base64').toString(), '%PDF-1.4 prueba');
+    assert.match(parts[2] ?? '', /Content-Type: text\/csv/);
+    assert.match(parts[2] ?? '', /filename="informe\.csv"/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('send_message refuses a missing attachment before contacting Gmail', async () => {
+  h = await startHarness([on('POST', '/gmail/v1/users/me/messages/send', () => ({ body: { id: 's1', threadId: 't' } }))]);
+  const { isError } = await h.call('send_message', {
+    account: ALICE,
+    to: ['ana@cliente.es'],
+    subject: 'x',
+    body: 'y',
+    attachments: [{ path: join(tmpdir(), 'no-existe-gmm.pdf') }],
+  });
+  assert.equal(isError, true);
+  assert.equal(sent('POST', /\/messages\/send$/).length, 0);
 });

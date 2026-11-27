@@ -6,9 +6,9 @@
  */
 
 import { createHash } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, extname, join, resolve } from 'node:path';
 
 import { gmail as gmailApi, type gmail_v1 } from '@googleapis/gmail';
 import { GMAIL_SCOPES } from '../auth/oauth.js';
@@ -22,6 +22,7 @@ import type {
   EmailMessage,
   EmailSummary,
   LabelInfo,
+  OutgoingAttachment,
   OutgoingMessage,
   SendResult,
   ThreadResult,
@@ -311,12 +312,133 @@ function base64Part(text: string): string {
   return Buffer.from(text, 'utf8').toString('base64').replace(/(.{76})/g, '$1\r\n');
 }
 
-export function buildRawMessage(from: AccountId, message: OutgoingMessage): string {
+/** Gmail's own ceiling for a message with its attachments. */
+export const MAX_MESSAGE_BYTES = 25 * 1024 * 1024;
+
+/**
+ * Above this size the message goes through Gmail's media upload endpoint instead of a JSON body:
+ * a base64url "raw" inside JSON hits the metadata request limit long before Gmail's 25 MB cap.
+ */
+const MEDIA_UPLOAD_THRESHOLD = 4 * 1024 * 1024;
+
+const MIME_TYPES: Record<string, string> = {
+  '.pdf': 'application/pdf',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.txt': 'text/plain',
+  '.csv': 'text/csv',
+  '.md': 'text/markdown',
+  '.html': 'text/html',
+  '.json': 'application/json',
+  '.xml': 'application/xml',
+  '.zip': 'application/zip',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.odt': 'application/vnd.oasis.opendocument.text',
+  '.ods': 'application/vnd.oasis.opendocument.spreadsheet',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ics': 'text/calendar',
+  '.eml': 'message/rfc822',
+};
+
+/** A content type from the file extension; unknown extensions go as a generic binary. */
+export function guessContentType(filename: string): string {
+  return MIME_TYPES[extname(filename).toLowerCase()] ?? 'application/octet-stream';
+}
+
+/**
+ * Reads attachment files from disk. Fails before anything is sent if a path is missing, is not a
+ * file, or the total would exceed Gmail's 25 MB limit.
+ */
+export async function loadAttachments(
+  files: { path: string; filename?: string; contentType?: string }[],
+): Promise<OutgoingAttachment[]> {
+  const loaded: OutgoingAttachment[] = [];
+  let total = 0;
+  for (const file of files) {
+    const fullPath = resolve(file.path);
+    let size: number;
+    try {
+      const info = await stat(fullPath);
+      if (!info.isFile()) {
+        throw new GmailMcpError('INVALID_ARGUMENT', `Attachment is not a file: ${fullPath}`);
+      }
+      size = info.size;
+    } catch (error) {
+      if (error instanceof GmailMcpError) throw error;
+      throw new GmailMcpError('INVALID_ARGUMENT', `Attachment not found: ${fullPath}`);
+    }
+    total += size;
+    if (total > MAX_MESSAGE_BYTES) {
+      throw new GmailMcpError(
+        'INVALID_ARGUMENT',
+        "Attachments add up to more than Gmail's 25 MB limit. Share large files through Drive instead.",
+      );
+    }
+    const filename = (file.filename ?? '').trim() || basename(fullPath);
+    loaded.push({
+      filename,
+      contentType: file.contentType ?? guessContentType(filename),
+      data: await readFile(fullPath),
+    });
+  }
+  return loaded;
+}
+
+function boundaryFor(kind: string, message: OutgoingMessage): string {
+  const files = (message.attachments ?? []).map((a) => `${a.filename}:${a.data.length}`).join(',');
+  const seed = createHash('sha256')
+    .update(`${kind}|${message.subject}|${message.body}|${files}`)
+    .digest('hex')
+    .slice(0, 24);
+  return `=_${kind}_${seed}`;
+}
+
+/** Content-Disposition with an ASCII fallback and the RFC 2231 UTF-8 name for accents. */
+function dispositionFor(filename: string): string {
+  const clean = sanitizeHeaderValue(filename).replace(/["\\]/g, '_');
+  const ascii = clean.replace(/[^\x20-\x7e]/g, '_');
+  if (ascii === clean) return `attachment; filename="${clean}"`;
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(clean)}`;
+}
+
+/** The body as a MIME entity: its own Content-Type headers, a blank line, then the content. */
+function bodyEntity(message: OutgoingMessage): string {
+  if (message.isHtml === true) {
+    // multipart/alternative: text first, HTML last (clients show the last part they can render).
+    const boundary = boundaryFor('alt', message);
+    const text =
+      message.textBody && message.textBody.trim() !== ''
+        ? message.textBody
+        : htmlToPlainAlternative(message.body);
+    const parts = [
+      `--${boundary}\r\nContent-Type: text/plain; charset="UTF-8"\r\nContent-Transfer-Encoding: base64\r\n\r\n${base64Part(text)}`,
+      `--${boundary}\r\nContent-Type: text/html; charset="UTF-8"\r\nContent-Transfer-Encoding: base64\r\n\r\n${base64Part(message.body)}`,
+      `--${boundary}--`,
+    ];
+    return `Content-Type: multipart/alternative; boundary="${boundary}"\r\n\r\n${parts.join('\r\n')}\r\n`;
+  }
+  // Gmail accepts long base64 lines, but wrapping keeps the message RFC-clean.
+  return `Content-Type: text/plain; charset="UTF-8"\r\nContent-Transfer-Encoding: base64\r\n\r\n${base64Part(message.body)}`;
+}
+
+/** The full RFC 822 message as text (not yet base64url-encoded). */
+export function buildMimeMessage(from: AccountId, message: OutgoingMessage): string {
   if (message.to.length === 0) {
     throw new GmailMcpError('INVALID_ARGUMENT', 'At least one "to" recipient is required.');
   }
 
-  const contentType = message.isHtml === true ? 'text/html' : 'text/plain';
   const headers: string[] = [
     `From: ${sanitizeHeaderValue(from)}`,
     `To: ${message.to.map((a) => sanitizeHeaderValue(a)).join(', ')}`,
@@ -337,25 +459,34 @@ export function buildRawMessage(from: AccountId, message: OutgoingMessage): stri
 
   headers.push('MIME-Version: 1.0');
 
-  if (message.isHtml === true) {
-    // multipart/alternative: text first, HTML last (clients show the last part they can render).
-    const boundary = `=_alt_${Buffer.from(message.subject + message.body.length).toString('hex').slice(0, 24)}_${message.body.length}`;
-    const text = message.textBody && message.textBody.trim() !== '' ? message.textBody : htmlToPlainAlternative(message.body);
-    headers.push(`Content-Type: multipart/alternative; boundary="${boundary}"`);
-    const parts = [
-      `--${boundary}\r\nContent-Type: text/plain; charset="UTF-8"\r\nContent-Transfer-Encoding: base64\r\n\r\n${base64Part(text)}`,
-      `--${boundary}\r\nContent-Type: text/html; charset="UTF-8"\r\nContent-Transfer-Encoding: base64\r\n\r\n${base64Part(message.body)}`,
-      `--${boundary}--`,
-    ];
-    const raw = `${headers.join('\r\n')}\r\n\r\n${parts.join('\r\n')}\r\n`;
-    return Buffer.from(raw, 'utf8').toString('base64url');
+  const attachments = message.attachments ?? [];
+  if (attachments.length === 0) {
+    return `${headers.join('\r\n')}\r\n${bodyEntity(message)}`;
   }
 
-  headers.push(`Content-Type: ${contentType}; charset="UTF-8"`);
-  headers.push('Content-Transfer-Encoding: base64');
-  // Gmail accepts long base64 lines, but wrapping keeps the message RFC-clean.
-  const raw = `${headers.join('\r\n')}\r\n\r\n${base64Part(message.body)}`;
-  return Buffer.from(raw, 'utf8').toString('base64url');
+  const boundary = boundaryFor('mix', message);
+  headers.push(`Content-Type: multipart/mixed; boundary="${boundary}"`);
+  const parts = [`--${boundary}\r\n${bodyEntity(message)}`];
+  for (const file of attachments) {
+    const name = encodeHeader(sanitizeHeaderValue(file.filename)).replace(/["\\]/g, '_');
+    parts.push(
+      `--${boundary}\r\n` +
+        `Content-Type: ${sanitizeHeaderValue(file.contentType)}; name="${name}"\r\n` +
+        `Content-Disposition: ${dispositionFor(file.filename)}\r\n` +
+        'Content-Transfer-Encoding: base64\r\n\r\n' +
+        file.data.toString('base64').replace(/(.{76})/g, '$1\r\n'),
+    );
+  }
+  parts.push(`--${boundary}--`);
+  return `${headers.join('\r\n')}\r\n\r\n${parts.join('\r\n')}\r\n`;
+}
+
+function toRaw(mime: string): string {
+  return Buffer.from(mime, 'utf8').toString('base64url');
+}
+
+export function buildRawMessage(from: AccountId, message: OutgoingMessage): string {
+  return toRaw(buildMimeMessage(from, message));
 }
 
 // ---------------------------------------------------------------------------
@@ -486,13 +617,22 @@ export async function createDraft(
 ): Promise<DraftResult> {
   const { email, api } = await gmailFor(reference);
   try {
-    const raw = buildRawMessage(await resolveSender(api, email, message.from), message);
-    const response = await api.users.drafts.create({
-      userId: 'me',
-      requestBody: {
-        message: message.threadId ? { raw, threadId: message.threadId } : { raw },
-      },
-    });
+    const mime = buildMimeMessage(await resolveSender(api, email, message.from), message);
+    const response =
+      Buffer.byteLength(mime) > MEDIA_UPLOAD_THRESHOLD
+        ? await api.users.drafts.create({
+            userId: 'me',
+            requestBody: message.threadId ? { message: { threadId: message.threadId } } : {},
+            media: { mimeType: 'message/rfc822', body: mime },
+          })
+        : await api.users.drafts.create({
+            userId: 'me',
+            requestBody: {
+              message: message.threadId
+                ? { raw: toRaw(mime), threadId: message.threadId }
+                : { raw: toRaw(mime) },
+            },
+          });
     return {
       account: email,
       draftId: response.data.id ?? '',
@@ -510,11 +650,20 @@ export async function sendMessage(
 ): Promise<SendResult> {
   const { email, api } = await gmailFor(reference);
   try {
-    const raw = buildRawMessage(await resolveSender(api, email, message.from), message);
-    const response = await api.users.messages.send({
-      userId: 'me',
-      requestBody: message.threadId ? { raw, threadId: message.threadId } : { raw },
-    });
+    const mime = buildMimeMessage(await resolveSender(api, email, message.from), message);
+    const response =
+      Buffer.byteLength(mime) > MEDIA_UPLOAD_THRESHOLD
+        ? await api.users.messages.send({
+            userId: 'me',
+            requestBody: message.threadId ? { threadId: message.threadId } : {},
+            media: { mimeType: 'message/rfc822', body: mime },
+          })
+        : await api.users.messages.send({
+            userId: 'me',
+            requestBody: message.threadId
+              ? { raw: toRaw(mime), threadId: message.threadId }
+              : { raw: toRaw(mime) },
+          });
     return {
       account: email,
       id: response.data.id ?? '',
@@ -537,7 +686,7 @@ export async function replyToMessage(
   reference: AccountId,
   messageId: string,
   body: string,
-  options: { replyAll?: boolean; isHtml?: boolean; from?: string } = {},
+  options: { replyAll?: boolean; isHtml?: boolean; from?: string; attachments?: OutgoingAttachment[] } = {},
 ): Promise<SendResult> {
   const original = await fetchMessage(reference, messageId);
 
@@ -569,6 +718,7 @@ export async function replyToMessage(
   if (references) outgoing.references = references;
   if (options.isHtml === true) outgoing.isHtml = true;
   if (options.from !== undefined) outgoing.from = options.from;
+  if (options.attachments && options.attachments.length > 0) outgoing.attachments = options.attachments;
 
   return sendMessage(reference, outgoing);
 }

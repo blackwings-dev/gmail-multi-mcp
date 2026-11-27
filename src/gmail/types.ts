@@ -223,4 +223,13 @@ export interface OutgoingMessage {
    * derived from the HTML.
    */
   textBody?: string;
+  /** Files sent with the message; the body becomes the first part of a multipart/mixed. */
+  attachments?: OutgoingAttachment[];
+}
+
+/** A file already read from disk, ready to be MIME-encoded. */
+export interface OutgoingAttachment {
+  filename: string;
+  contentType: string;
+  data: Buffer;
 }

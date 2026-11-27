@@ -18,6 +18,7 @@ import { readConfig, readTokens } from './auth/token-store.js';
 import {
   createDraft,
   downloadAttachment,
+  loadAttachments,
   fetchMessage,
   fetchThread,
   labelMessage,
@@ -60,7 +61,7 @@ import {
   updateContact,
 } from './contacts/client.js';
 import type { ContactWriteRequest } from './contacts/types.js';
-import type { AccountStatus, OutgoingMessage } from './gmail/types.js';
+import type { AccountStatus, OutgoingAttachment, OutgoingMessage } from './gmail/types.js';
 import { GmailMcpError } from './gmail/types.js';
 
 export const SERVER_NAME = 'gmail-multi-mcp';
@@ -228,6 +229,45 @@ const textBodyArg = z
       'if this is omitted the text part is derived from the HTML.',
   );
 
+const attachmentsArg = z
+  .array(
+    z.object({
+      path: z.string().min(1).describe('Absolute path of a local file to attach.'),
+      filename: z
+        .string()
+        .min(1)
+        .optional()
+        .describe('Name shown to the recipient. Defaults to the file name on disk.'),
+      content_type: z
+        .string()
+        .min(1)
+        .optional()
+        .describe('MIME type. Guessed from the extension when omitted.'),
+    }),
+  )
+  .optional()
+  .describe(
+    'Local files to attach. Everything together must stay under Gmail\'s 25 MB limit; ' +
+      'for bigger files share a Drive link instead.',
+  );
+
+interface AttachmentArg {
+  path: string;
+  filename?: string;
+  content_type?: string;
+}
+
+async function toAttachments(args: AttachmentArg[] | undefined) {
+  if (!args || args.length === 0) return [];
+  return loadAttachments(
+    args.map((a) => ({
+      path: a.path,
+      ...(a.filename !== undefined ? { filename: a.filename } : {}),
+      ...(a.content_type !== undefined ? { contentType: a.content_type } : {}),
+    })),
+  );
+}
+
 const composeArgs = {
   account: accountArg,
   from: fromArg,
@@ -242,6 +282,7 @@ const composeArgs = {
     .string()
     .optional()
     .describe('Attach to an existing thread. Prefer the "reply" tool for answering a message.'),
+  attachments: attachmentsArg,
 };
 
 interface ComposeArgs {
@@ -255,9 +296,10 @@ interface ComposeArgs {
   bcc?: string[];
   is_html?: boolean;
   thread_id?: string;
+  attachments?: AttachmentArg[];
 }
 
-function toOutgoing(args: ComposeArgs): OutgoingMessage {
+async function toOutgoing(args: ComposeArgs): Promise<OutgoingMessage> {
   const message: OutgoingMessage = { to: args.to, subject: args.subject, body: args.body };
   if (args.cc && args.cc.length > 0) message.cc = args.cc;
   if (args.bcc && args.bcc.length > 0) message.bcc = args.bcc;
@@ -265,6 +307,8 @@ function toOutgoing(args: ComposeArgs): OutgoingMessage {
   if (args.thread_id) message.threadId = args.thread_id;
   if (args.from) message.from = args.from;
   if (args.text_body) message.textBody = args.text_body;
+  const attachments = await toAttachments(args.attachments);
+  if (attachments.length > 0) message.attachments = attachments;
   return message;
 }
 
@@ -545,7 +589,7 @@ export function createMcpServer(): McpServer {
         openWorldHint: true,
       },
     },
-    guard(async (args: ComposeArgs) => ok(await createDraft(args.account, toOutgoing(args)))),
+    guard(async (args: ComposeArgs) => ok(await createDraft(args.account, await toOutgoing(args)))),
   );
 
   // --- reply ---------------------------------------------------------------
@@ -567,6 +611,7 @@ export function createMcpServer(): McpServer {
           .describe('Also copy everyone in the original Cc. Defaults to false.'),
         is_html: z.boolean().optional().describe('Send the body as text/html.'),
         from: fromArg,
+        attachments: attachmentsArg,
       },
       annotations: {
         readOnlyHint: false,
@@ -583,6 +628,7 @@ export function createMcpServer(): McpServer {
         reply_all,
         is_html,
         from,
+        attachments,
       }: {
         account: string;
         message_id: string;
@@ -590,8 +636,16 @@ export function createMcpServer(): McpServer {
         reply_all?: boolean;
         is_html?: boolean;
         from?: string;
+        attachments?: AttachmentArg[];
       }) => {
-        const options: { replyAll?: boolean; isHtml?: boolean; from?: string } = {};
+        const options: {
+          replyAll?: boolean;
+          isHtml?: boolean;
+          from?: string;
+          attachments?: OutgoingAttachment[];
+        } = {};
+        const files = await toAttachments(attachments);
+        if (files.length > 0) options.attachments = files;
         if (reply_all !== undefined) options.replyAll = reply_all;
         if (is_html !== undefined) options.isHtml = is_html;
         if (from !== undefined) options.from = from;
@@ -616,7 +670,7 @@ export function createMcpServer(): McpServer {
         openWorldHint: true,
       },
     },
-    guard(async (args: ComposeArgs) => ok(await sendMessage(args.account, toOutgoing(args)))),
+    guard(async (args: ComposeArgs) => ok(await sendMessage(args.account, await toOutgoing(args)))),
   );
 
   // --- list_labels ---------------------------------------------------------
