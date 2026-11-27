@@ -629,6 +629,8 @@ test('send_message attaches local files as multipart/mixed, with accents in the 
     assert.match(parts[0] ?? '', /Content-Type: multipart\/alternative/);
     assert.match(parts[1] ?? '', /Content-Type: application\/pdf/);
     assert.match(parts[1] ?? '', /filename\*=UTF-8''Presupuesto%20%C3%B1and%C3%BA\.pdf/);
+    const word = /filename="=\?UTF-8\?B\?([^?]+)\?="/.exec(parts[1] ?? '')?.[1] ?? '';
+    assert.equal(Buffer.from(word, 'base64').toString('utf8'), 'Presupuesto ñandú.pdf');
     const pdfData = (parts[1] ?? '').split('\r\n\r\n')[1] ?? '';
     assert.equal(Buffer.from(pdfData.replace(/\r\n/g, ''), 'base64').toString(), '%PDF-1.4 prueba');
     assert.match(parts[2] ?? '', /Content-Type: text\/csv/);

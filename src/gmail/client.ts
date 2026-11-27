@@ -405,12 +405,12 @@ function boundaryFor(kind: string, message: OutgoingMessage): string {
   return `=_${kind}_${seed}`;
 }
 
-/** Content-Disposition with an ASCII fallback and the RFC 2231 UTF-8 name for accents. */
+/** Content-Disposition that keeps accents: RFC 2047 word in filename= plus RFC 2231 filename*. */
 function dispositionFor(filename: string): string {
   const clean = sanitizeHeaderValue(filename).replace(/["\\]/g, '_');
-  const ascii = clean.replace(/[^\x20-\x7e]/g, '_');
-  if (ascii === clean) return `attachment; filename="${clean}"`;
-  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(clean)}`;
+  if (/^[\x20-\x7e]*$/.test(clean)) return `attachment; filename="${clean}"`;
+  // Gmail and Outlook read the RFC 2047 word in filename=; strict RFC 2231 readers use filename*.
+  return `attachment; filename="${encodeHeader(clean)}"; filename*=UTF-8''${encodeURIComponent(clean)}`;
 }
 
 /** The body as a MIME entity: its own Content-Type headers, a blank line, then the content. */
