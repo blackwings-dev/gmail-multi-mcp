@@ -186,6 +186,49 @@ export interface DraftResult {
   threadId: string;
 }
 
+/** One draft as `list_drafts` shows it: enough to recognise it, not its body. */
+export interface DraftSummary {
+  draftId: string;
+  messageId: string;
+  threadId: string;
+  to: string[];
+  subject: string | null;
+  date: string | null;
+  snippet: string | null;
+}
+
+export interface DraftListResult {
+  account: AccountId;
+  /** The Gmail query applied, or null when every draft was listed. */
+  query: string | null;
+  totalResults: number;
+  drafts: DraftSummary[];
+  /** True when Gmail has more drafts beyond this page. */
+  hasMore: boolean;
+  /** Pass as `page_token` to get the next page; null on the last one. */
+  nextPageToken: string | null;
+  /** Only present when some drafts were listed but could not be read. */
+  skipped?: { draftId: string; code: string; error: string }[];
+}
+
+/**
+ * The outcome of deleting a draft.
+ *
+ * The draft is read before it is deleted so the answer can say WHICH draft went:
+ * drafts have no bin, so a wrong id cannot be put right afterwards.
+ */
+export interface DraftDeleteResult extends DraftSummary {
+  account: AccountId;
+  deleted: true;
+}
+
+/** What `send_draft` answers: the sent message, the draft it came from, and who it went to. */
+export interface DraftSendResult extends SendResult {
+  draftId: string;
+  to: string[];
+  subject: string | null;
+}
+
 /** Payload shared by `create_draft`, `send_message` and `reply`. */
 export interface OutgoingMessage {
   /**

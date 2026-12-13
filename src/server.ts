@@ -1,5 +1,5 @@
 /**
- * The MCP server: twenty-eight tools over N Google accounts — Gmail, Drive, Calendar
+ * The MCP server: thirty-two tools over N Google accounts — Gmail, Drive, Calendar
  * and Contacts.
  *
  * ⚠️ NOTHING IN THIS PROCESS MAY WRITE TO STDOUT.
@@ -17,12 +17,15 @@ import { z } from 'zod';
 import { readConfig, readTokens } from './auth/token-store.js';
 import {
   createDraft,
+  deleteDraft,
   fetchMessage,
   fetchThread,
   labelMessage,
+  listDrafts,
   listLabels,
   probeAccount,
   replyToMessage,
+  sendDraft,
   sendMessage,
   trashMessage,
   untrashMessage,
@@ -480,6 +483,115 @@ export function createMcpServer(): McpServer {
     guard(async (args: ComposeArgs) => ok(await createDraft(args.account, toOutgoing(args)))),
   );
 
+  // --- list_drafts ---------------------------------------------------------
+  server.registerTool(
+    'list_drafts',
+    {
+      title: 'List drafts',
+      description:
+        'List the drafts of one account: draft id, message id, recipients, subject, date ' +
+        'and a snippet. Use the draft id with send_draft or delete_draft. Optionally ' +
+        'filter with Gmail query syntax, as in the Gmail search box. When "hasMore" is ' +
+        'true, pass "nextPageToken" as page_token for the next page. Drafts that could ' +
+        'not be read are listed in "skipped" rather than failing the whole list.',
+      inputSchema: {
+        account: accountArg,
+        q: z
+          .string()
+          .optional()
+          .describe('Gmail search query to filter the drafts, e.g. "to:ana@x.com". Omit to list all.'),
+        max_results: z
+          .number()
+          .int()
+          .min(1)
+          .max(100)
+          .optional()
+          .describe('Maximum drafts to return. Default 20.'),
+        page_token: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('The nextPageToken of a previous list_drafts call, to get the next page.'),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    guard(
+      async ({
+        account,
+        q,
+        max_results,
+        page_token,
+      }: {
+        account: string;
+        q?: string;
+        max_results?: number;
+        page_token?: string;
+      }) => {
+        const options: { maxResults?: number; query?: string; pageToken?: string } = {};
+        if (max_results !== undefined) options.maxResults = max_results;
+        if (q !== undefined) options.query = q;
+        if (page_token !== undefined) options.pageToken = page_token;
+        return ok(await listDrafts(account, options));
+      },
+    ),
+  );
+
+  // --- delete_draft --------------------------------------------------------
+  server.registerTool(
+    'delete_draft',
+    {
+      title: 'Delete a draft',
+      description:
+        'Delete a draft PERMANENTLY. This is IRREVERSIBLE — drafts have no bin, there is ' +
+        'no undo and nothing can bring it back. The draft is read before deletion so the ' +
+        'answer says what was removed. Only do this when the user has clearly asked for it.',
+      inputSchema: {
+        account: accountArg,
+        draft_id: z.string().min(1).describe('Draft to delete, as returned by list_drafts.'),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    guard(async ({ account, draft_id }: { account: string; draft_id: string }) =>
+      ok(await deleteDraft(account, draft_id)),
+    ),
+  );
+
+  // --- send_draft ----------------------------------------------------------
+  server.registerTool(
+    'send_draft',
+    {
+      title: 'Send a draft',
+      description:
+        'SEND an existing draft immediately, exactly as it is saved. There is no undo. ' +
+        'Gmail removes the draft once it is sent. The draft is read first, so an unknown ' +
+        'id fails without sending and the answer says who it went to. If the user has ' +
+        'not clearly asked for it to be sent, do not call this.',
+      inputSchema: {
+        account: accountArg,
+        draft_id: z.string().min(1).describe('Draft to send, as returned by list_drafts.'),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    },
+    guard(async ({ account, draft_id }: { account: string; draft_id: string }) =>
+      ok(await sendDraft(account, draft_id)),
+    ),
+  );
+
   // --- reply ---------------------------------------------------------------
   server.registerTool(
     'reply',
@@ -616,7 +728,7 @@ export function createMcpServer(): McpServer {
         'Move a message to the bin. This is NOT a permanent delete: the message keeps ' +
         'existing and untrash_email brings it back. Gmail does empty the bin by itself ' +
         'after 30 days, so it becomes permanent eventually — treat it as reversible for ' +
-        'a month, not for ever. This server has no permanent-delete tool at all. The ' +
+        'a month, not for ever. This server cannot permanently delete a message. The ' +
         'answer names the message that moved, so a wrong id is visible immediately.',
       inputSchema: {
         account: accountArg,
