@@ -1,5 +1,5 @@
 /**
- * The MCP server: thirty-two tools over N Google accounts — Gmail, Drive, Calendar
+ * The MCP server: thirty-three tools over N Google accounts — Gmail, Drive, Calendar
  * and Contacts.
  *
  * ⚠️ NOTHING IN THIS PROCESS MAY WRITE TO STDOUT.
@@ -17,6 +17,7 @@ import { z } from 'zod';
 import { readConfig, readTokens } from './auth/token-store.js';
 import {
   createDraft,
+  downloadAttachment,
   deleteDraft,
   fetchMessage,
   fetchThread,
@@ -221,15 +222,31 @@ const fromArg = z
       'as "alias@domain" or "Name <alias@domain>". Rejected if Gmail does not list it as verified for that account.',
   );
 
+const textBodyArg = z
+  .string()
+  .min(1)
+  .optional()
+  .describe(
+    'Only with is_html: the plain-text alternative. HTML is always sent as multipart/alternative; ' +
+      'if this is omitted the text part is derived from the HTML.',
+  );
+
 const composeArgs = {
   account: accountArg,
   from: fromArg,
+  text_body: textBodyArg,
   to: z.array(z.string().min(1)).min(1).describe('Recipients. Plain addresses or "Name <a@b.c>".'),
   subject: z.string().describe('Subject line. Non-ASCII is encoded automatically.'),
   body: bodyArg,
   cc: z.array(z.string().min(1)).optional().describe('Carbon-copy recipients.'),
   bcc: z.array(z.string().min(1)).optional().describe('Blind carbon-copy recipients.'),
-  is_html: z.boolean().optional().describe('Send the body as text/html instead of text/plain.'),
+  is_html: z
+    .boolean()
+    .optional()
+    .describe(
+      'Send the body as HTML. It goes out as multipart/alternative with a plain-text part: ' +
+        'text_body if given, otherwise derived from the HTML.',
+    ),
   thread_id: z
     .string()
     .optional()
@@ -239,6 +256,7 @@ const composeArgs = {
 interface ComposeArgs {
   account: string;
   from?: string;
+  text_body?: string;
   to: string[];
   subject: string;
   body: string;
@@ -255,6 +273,7 @@ function toOutgoing(args: ComposeArgs): OutgoingMessage {
   if (args.is_html === true) message.isHtml = true;
   if (args.thread_id) message.threadId = args.thread_id;
   if (args.from) message.from = args.from;
+  if (args.text_body) message.textBody = args.text_body;
   return message;
 }
 
@@ -464,6 +483,68 @@ export function createMcpServer(): McpServer {
     ),
   );
 
+  // --- download_attachment -------------------------------------------------
+  server.registerTool(
+    'download_attachment',
+    {
+      title: 'Download an attachment',
+      description:
+        'Save one attachment of a message to disk and return where it went, its size and ' +
+        'its SHA-256. The content is not returned: open the saved file if you need it. ' +
+        'Pick the attachment by "filename" (as read_message lists it), or by "attachment_id" ' +
+        '(fetched directly, so an id from an earlier read_message still works). Never ' +
+        'overwrites: a taken name gets " (2)". Files over 50 MB are refused. save_dir must be ' +
+        'inside the default folder or the user home folder (relative paths go inside the ' +
+        'default folder); network (UNC) paths are refused, and executable file types ' +
+        '(.exe, .bat, .ps1, .js, .lnk...) can only go to the default folder.',
+      inputSchema: {
+        message_id: z.string().min(1).describe('Message id, as returned by search_emails.'),
+        account: accountArg,
+        filename: z.string().min(1).optional().describe('Attachment file name, as read_message lists it.'),
+        attachment_id: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Attachment id from read_message. Fetched as given, even if Gmail has since re-issued the ids.'),
+        save_dir: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            'Folder to save into, inside the user home folder. Defaults to a gmail-multi-mcp folder ' +
+              'in the system temp directory; a relative path is taken inside that folder.',
+          ),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    },
+    guard(
+      async ({
+        message_id,
+        account,
+        filename,
+        attachment_id,
+        save_dir,
+      }: {
+        message_id: string;
+        account: string;
+        filename?: string;
+        attachment_id?: string;
+        save_dir?: string;
+      }) => {
+        const options: { filename?: string; attachmentId?: string; saveDir?: string } = {};
+        if (filename !== undefined) options.filename = filename;
+        if (attachment_id !== undefined) options.attachmentId = attachment_id;
+        if (save_dir !== undefined) options.saveDir = save_dir;
+        return ok(await downloadAttachment(account, message_id, options));
+      },
+    ),
+  );
+
   // --- create_draft --------------------------------------------------------
   server.registerTool(
     'create_draft',
@@ -609,7 +690,14 @@ export function createMcpServer(): McpServer {
           .boolean()
           .optional()
           .describe('Also copy everyone in the original Cc. Defaults to false.'),
-        is_html: z.boolean().optional().describe('Send the body as text/html.'),
+        is_html: z
+          .boolean()
+          .optional()
+          .describe(
+            'Send the body as HTML, as multipart/alternative with a plain-text part: ' +
+              'text_body if given, otherwise derived from the HTML.',
+          ),
+        text_body: textBodyArg,
         from: fromArg,
       },
       annotations: {
@@ -626,6 +714,7 @@ export function createMcpServer(): McpServer {
         body,
         reply_all,
         is_html,
+        text_body,
         from,
       }: {
         account: string;
@@ -633,11 +722,13 @@ export function createMcpServer(): McpServer {
         body: string;
         reply_all?: boolean;
         is_html?: boolean;
+        text_body?: string;
         from?: string;
       }) => {
-        const options: { replyAll?: boolean; isHtml?: boolean; from?: string } = {};
+        const options: { replyAll?: boolean; isHtml?: boolean; from?: string; textBody?: string } = {};
         if (reply_all !== undefined) options.replyAll = reply_all;
         if (is_html !== undefined) options.isHtml = is_html;
+        if (text_body !== undefined) options.textBody = text_body;
         if (from !== undefined) options.from = from;
         return ok(await replyToMessage(account, message_id, body, options));
       },

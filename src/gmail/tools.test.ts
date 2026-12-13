@@ -7,6 +7,10 @@
  */
 
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 
 import {
@@ -281,6 +285,41 @@ test('create_draft honours "from" as well', async () => {
   assert.match(raw, /^From: Press Office <press@example\.org>\r\n/);
 });
 
+test('an HTML message goes out as multipart/alternative with a text part derived from it', async () => {
+  h = await startHarness([on('POST', '/gmail/v1/users/me/messages/send', () => ({ body: { id: 's1', threadId: 't' } }))]);
+  await h.call('send_message', {
+    account: ALICE,
+    to: ['ana@cliente.es'],
+    subject: 'Hola',
+    body: '<html><head><style>p{color:red}</style></head><body><p>Hola <b>Ana</b></p><p><a href="https://example.org/x">Ver ficha</a></p></body></html>',
+    is_html: true,
+  });
+  const [req] = sent('POST', /\/messages\/send$/);
+  assert.ok(req);
+  const raw = decodeRaw((req.json as { raw: string }).raw);
+  const boundary = /Content-Type: multipart\/alternative; boundary="([^"]+)"/.exec(raw)?.[1];
+  assert.ok(boundary, 'multipart/alternative header');
+  const parts = raw.split(`--${boundary}`).slice(1, -1);
+  assert.equal(parts.length, 2);
+  assert.match(parts[0] ?? '', /Content-Type: text\/plain/);
+  assert.match(parts[1] ?? '', /Content-Type: text\/html/);
+  const decode = (part: string) => Buffer.from((part.split('\r\n\r\n')[1] ?? '').replace(/\r\n/g, ''), 'base64').toString('utf8');
+  const text = decode(parts[0] ?? '');
+  assert.match(text, /Hola Ana/);
+  assert.match(text, /Ver ficha \(https:\/\/example\.org\/x\)/);
+  assert.doesNotMatch(text, /color:red|<p>/);
+  assert.match(decode(parts[1] ?? ''), /<b>Ana<\/b>/);
+});
+
+test('an HTML message uses the given text_body as its plain-text part', async () => {
+  h = await startHarness([on('POST', '/gmail/v1/users/me/messages/send', () => ({ body: { id: 's1', threadId: 't' } }))]);
+  await h.call('send_message', { account: ALICE, to: ['ana@cliente.es'], subject: 'Hola', body: '<p>HTML</p>', is_html: true, text_body: 'Texto propio' });
+  const [req] = sent('POST', /\/messages\/send$/);
+  assert.ok(req);
+  const raw = decodeRaw((req.json as { raw: string }).raw);
+  assert.ok(raw.includes(Buffer.from('Texto propio', 'utf8').toString('base64')));
+});
+
 test('send_message rejects an empty recipient list before contacting Gmail', async () => {
   h = await startHarness([]);
   const { isError } = await h.call('send_message', { account: ALICE, to: [], subject: 's', body: 'b' });
@@ -412,6 +451,351 @@ test('untrash_email restores the message', async () => {
   ]);
   const { data } = await h.call('untrash_email', { account: ALICE, message_id: 'm1' });
   assert.equal(data['trashed'], false);
+});
+
+// --- download_attachment -----------------------------------------------------
+
+const PDF = Buffer.from('%PDF-1.4 factura de prueba');
+
+/** A message with a body and attachments; `inline` ones carry their data in the message itself. */
+function withAttachments(
+  id: string,
+  files: { filename: string; attachmentId?: string; inline?: Buffer; size?: number }[],
+): Record<string, unknown> {
+  const base = message(id, { subject: 'Factura' });
+  const payload = base['payload'] as Record<string, unknown>;
+  return {
+    ...base,
+    payload: {
+      mimeType: 'multipart/mixed',
+      headers: payload['headers'],
+      parts: [
+        { mimeType: 'text/plain', body: { data: b64url('Adjunto la factura.') } },
+        ...files.map((f) => ({
+          mimeType: 'application/pdf',
+          filename: f.filename,
+          body: f.inline
+            ? { size: f.inline.length, data: f.inline.toString('base64url') }
+            : { size: f.size ?? PDF.length, attachmentId: f.attachmentId ?? 'att-1' },
+        })),
+      ],
+    },
+  };
+}
+
+const attachmentRoute = on('GET', /^\/gmail\/v1\/users\/me\/messages\/[^/]+\/attachments\/[^/]+$/, () => ({
+  body: { size: PDF.length, data: PDF.toString('base64url') },
+}));
+
+/** The server's default download folder, where any file type may land. */
+const DEFAULT_DIR = join(tmpdir(), 'gmail-multi-mcp', 'attachments');
+
+/** A throwaway folder inside the default download folder, so save_dir is always allowed. */
+async function scratchDir(): Promise<string> {
+  await mkdir(DEFAULT_DIR, { recursive: true });
+  return mkdtemp(join(DEFAULT_DIR, 'test-'));
+}
+
+async function exists(path: string): Promise<boolean> {
+  return stat(path).then(
+    () => true,
+    () => false,
+  );
+}
+
+test('download_attachment saves the file, reports its hash and never returns the content', async () => {
+  const dir = await scratchDir();
+  try {
+    h = await startHarness([
+      ...mailboxes({ [ALICE]: [withAttachments('m1', [{ filename: 'Factura-001.pdf' }])] }),
+      attachmentRoute,
+    ]);
+    const { isError, data } = await h.call('download_attachment', {
+      account: ALICE,
+      message_id: 'm1',
+      filename: 'Factura-001.pdf',
+      save_dir: dir,
+    });
+    assert.equal(isError, false);
+    assert.equal(data['savedTo'], join(dir, 'Factura-001.pdf'));
+    assert.equal(data['sizeBytes'], PDF.length);
+    assert.equal(data['sha256'], createHash('sha256').update(PDF).digest('hex'));
+    assert.equal(data['data'], undefined, 'the content must not travel in the response');
+    assert.deepEqual(await readFile(join(dir, 'Factura-001.pdf')), PDF);
+    assert.ok(requests.every((r) => r.account === ALICE));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('download_attachment never overwrites an existing file', async () => {
+  const dir = await scratchDir();
+  try {
+    h = await startHarness([
+      ...mailboxes({ [ALICE]: [withAttachments('m1', [{ filename: 'factura.pdf' }])] }),
+      attachmentRoute,
+    ]);
+    const args = { account: ALICE, message_id: 'm1', filename: 'factura.pdf', save_dir: dir };
+    await h.call('download_attachment', args);
+    const { data } = await h.call('download_attachment', args);
+    assert.equal(data['savedTo'], join(dir, 'factura (2).pdf'));
+    assert.deepEqual((await readdir(dir)).sort(), ['factura (2).pdf', 'factura.pdf']);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('download_attachment keeps a hostile file name inside the target folder', async () => {
+  const dir = await scratchDir();
+  try {
+    h = await startHarness([
+      ...mailboxes({ [ALICE]: [withAttachments('m1', [{ filename: '../../..\\evil:name?.pdf' }])] }),
+      attachmentRoute,
+    ]);
+    const { isError, data } = await h.call('download_attachment', {
+      account: ALICE,
+      message_id: 'm1',
+      filename: '../../..\\evil:name?.pdf',
+      save_dir: dir,
+    });
+    assert.equal(isError, false);
+    assert.equal(data['savedTo'], join(dir, 'evil_name_.pdf'));
+    assert.deepEqual(await readdir(dir), ['evil_name_.pdf']);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('download_attachment uses inline data without asking for the attachment', async () => {
+  const dir = await scratchDir();
+  try {
+    const small = Buffer.from('hola');
+    h = await startHarness(mailboxes({ [ALICE]: [withAttachments('m1', [{ filename: 'nota.txt', inline: small }])] }));
+    const { isError, data } = await h.call('download_attachment', {
+      account: ALICE,
+      message_id: 'm1',
+      filename: 'NOTA.TXT',
+      save_dir: dir,
+    });
+    assert.equal(isError, false);
+    assert.equal(data['sizeBytes'], small.length);
+    assert.equal(requests.filter((r) => r.url.pathname.includes('/attachments/')).length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('download_attachment names the attachments it has when the one asked for is not there', async () => {
+  h = await startHarness(mailboxes({ [ALICE]: [withAttachments('m1', [{ filename: 'Factura-001.pdf' }])] }));
+  const { isError, data } = await h.call('download_attachment', {
+    account: ALICE,
+    message_id: 'm1',
+    filename: 'otra.pdf',
+  });
+  assert.equal(isError, true);
+  assert.match(String(data['error']), /Factura-001\.pdf/);
+});
+
+test('download_attachment asks which one when two attachments share a name', async () => {
+  h = await startHarness(
+    mailboxes({
+      [ALICE]: [withAttachments('m1', [{ filename: 'doc.pdf', attachmentId: 'a' }, { filename: 'doc.pdf', attachmentId: 'b' }])],
+    }),
+  );
+  const { isError, data } = await h.call('download_attachment', { account: ALICE, message_id: 'm1', filename: 'doc.pdf' });
+  assert.equal(isError, true);
+  assert.match(String(data['error']), /attachment_id/);
+});
+
+test('download_attachment without a filename or an id is refused before any request', async () => {
+  h = await startHarness([]);
+  const { isError } = await h.call('download_attachment', { account: ALICE, message_id: 'm1' });
+  assert.equal(isError, true);
+  assert.equal(requests.length, 0);
+});
+
+test('download_attachment by attachment_id works even though Gmail re-issued the ids', async () => {
+  const dir = await scratchDir();
+  try {
+    h = await startHarness([
+      // The message, read again now, carries a NEW id; the caller holds the one from an earlier read.
+      ...mailboxes({ [ALICE]: [withAttachments('m1', [{ filename: 'Factura-001.pdf', attachmentId: 'fresh-id' }])] }),
+      attachmentRoute,
+    ]);
+    const { isError, data } = await h.call('download_attachment', {
+      account: ALICE,
+      message_id: 'm1',
+      attachment_id: 'old-id',
+      save_dir: dir,
+    });
+    assert.equal(isError, false, JSON.stringify(data));
+    assert.equal(data['filename'], 'Factura-001.pdf');
+    assert.equal(data['savedTo'], join(dir, 'Factura-001.pdf'));
+    assert.deepEqual(await readFile(join(dir, 'Factura-001.pdf')), PDF);
+    const fetched = sent('GET', /\/attachments\//).map((r) => r.url.pathname.split('/').pop());
+    assert.deepEqual(fetched, ['old-id'], 'the id given is the id asked for');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('download_attachment by attachment_id picks one of two attachments that share a name', async () => {
+  const dir = await scratchDir();
+  try {
+    h = await startHarness([
+      ...mailboxes({
+        [ALICE]: [withAttachments('m1', [{ filename: 'doc.pdf', attachmentId: 'a' }, { filename: 'doc.pdf', attachmentId: 'b' }])],
+      }),
+      attachmentRoute,
+    ]);
+    const { isError, data } = await h.call('download_attachment', { account: ALICE, message_id: 'm1', attachment_id: 'b', save_dir: dir });
+    assert.equal(isError, false, JSON.stringify(data));
+    assert.equal(data['filename'], 'doc.pdf');
+    assert.deepEqual(sent('GET', /\/attachments\//).map((r) => r.url.pathname.split('/').pop()), ['b']);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('download_attachment refuses an attachment over 50 MB before downloading it', async () => {
+  h = await startHarness([
+    ...mailboxes({ [ALICE]: [withAttachments('m1', [{ filename: 'enorme.zip', size: 51 * 1024 * 1024 }])] }),
+    attachmentRoute,
+  ]);
+  const { isError, data } = await h.call('download_attachment', { account: ALICE, message_id: 'm1', filename: 'enorme.zip' });
+  assert.equal(isError, true);
+  assert.match(String(data['error']), /50 MB/);
+  assert.equal(sent('GET', /\/attachments\//).length, 0, 'nothing downloaded');
+});
+
+test('download_attachment accepts 49 MB as announced, since Gmail receives up to 50 MB', async () => {
+  const dir = await scratchDir();
+  try {
+    h = await startHarness([
+      ...mailboxes({ [ALICE]: [withAttachments('m1', [{ filename: 'grande.pdf', size: 49 * 1024 * 1024 }])] }),
+      attachmentRoute,
+    ]);
+    const { isError } = await h.call('download_attachment', { account: ALICE, message_id: 'm1', filename: 'grande.pdf', save_dir: dir });
+    assert.equal(isError, false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('download_attachment refuses a UNC save_dir before any request', async () => {
+  for (const unc of ['\\\\servidor\\compartido\\x', '//servidor/compartido/x']) {
+    h = await startHarness(mailboxes({ [ALICE]: [withAttachments('m1', [{ filename: 'a.pdf' }])] }));
+    const { isError, data } = await h.call('download_attachment', { account: ALICE, message_id: 'm1', filename: 'a.pdf', save_dir: unc });
+    assert.equal(isError, true, unc);
+    assert.equal(data['code'], 'INVALID_ARGUMENT');
+    assert.match(String(data['error']), /UNC|network/i);
+    assert.equal(requests.length, 0, 'refused before touching Gmail');
+    await h.close();
+    h = undefined;
+  }
+});
+
+test('download_attachment refuses an absolute save_dir outside the allowed roots', async () => {
+  const outside = process.platform === 'win32' ? 'C:\\Windows\\Temp\\gmail-multi-mcp-x' : '/etc/gmail-multi-mcp-x';
+  h = await startHarness(mailboxes({ [ALICE]: [withAttachments('m1', [{ filename: 'a.pdf' }])] }));
+  const { isError, data } = await h.call('download_attachment', { account: ALICE, message_id: 'm1', filename: 'a.pdf', save_dir: outside });
+  assert.equal(isError, true);
+  assert.equal(data['code'], 'INVALID_ARGUMENT');
+  assert.equal(await exists(outside), false, 'the folder is not even created');
+});
+
+test('download_attachment takes a relative save_dir inside the default folder, and refuses one that climbs out', async () => {
+  const sub = `rel-${process.pid}`;
+  try {
+    h = await startHarness([...mailboxes({ [ALICE]: [withAttachments('m1', [{ filename: 'a.pdf' }])] }), attachmentRoute]);
+    const okCall = await h.call('download_attachment', { account: ALICE, message_id: 'm1', filename: 'a.pdf', save_dir: sub });
+    assert.equal(okCall.isError, false, JSON.stringify(okCall.data));
+    assert.equal(okCall.data['savedTo'], join(DEFAULT_DIR, sub, 'a.pdf'));
+
+    const climb = await h.call('download_attachment', {
+      account: ALICE,
+      message_id: 'm1',
+      filename: 'a.pdf',
+      save_dir: '../../../../../../../../escape',
+    });
+    assert.equal(climb.isError, true);
+    assert.equal(climb.data['code'], 'INVALID_ARGUMENT');
+  } finally {
+    await rm(join(DEFAULT_DIR, sub), { recursive: true, force: true });
+  }
+});
+
+test('download_attachment refuses an executable outside the default folder, but allows it inside', async () => {
+  const inHome = join(homedir(), `gmail-multi-mcp-test-${process.pid}`);
+  const dir = await scratchDir();
+  try {
+    h = await startHarness([...mailboxes({ [ALICE]: [withAttachments('m1', [{ filename: 'setup.EXE' }, { filename: 'x.ps1' }])] }), attachmentRoute]);
+    for (const filename of ['setup.EXE', 'x.ps1']) {
+      const refused = await h.call('download_attachment', { account: ALICE, message_id: 'm1', filename, save_dir: inHome });
+      assert.equal(refused.isError, true, filename);
+      assert.equal(refused.data['code'], 'INVALID_ARGUMENT');
+      assert.match(String(refused.data['error']), /executable/i);
+    }
+    assert.equal(sent('GET', /\/attachments\//).length, 0, 'nothing downloaded');
+    assert.equal(await exists(inHome), false);
+
+    const allowed = await h.call('download_attachment', { account: ALICE, message_id: 'm1', filename: 'setup.EXE', save_dir: dir });
+    assert.equal(allowed.isError, false, JSON.stringify(allowed.data));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+    await rm(inHome, { recursive: true, force: true });
+  }
+});
+
+test('download_attachment strips direction overrides and invisible characters from the name', async () => {
+  const dir = await scratchDir();
+  const sneaky = 'factura\u202Efdp.exe\u200B\u2066\u200F.txt';
+  try {
+    h = await startHarness([...mailboxes({ [ALICE]: [withAttachments('m1', [{ filename: sneaky }])] }), attachmentRoute]);
+    const { isError, data } = await h.call('download_attachment', { account: ALICE, message_id: 'm1', filename: sneaky, save_dir: dir });
+    assert.equal(isError, false, JSON.stringify(data));
+    assert.equal(data['savedTo'], join(dir, 'facturafdp.exe.txt'));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('download_attachment truncates a long name without losing the extension or splitting an emoji', async () => {
+  const dir = await scratchDir();
+  const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}';
+  const long = `${family.repeat(60)}.pdf`;
+  try {
+    h = await startHarness([...mailboxes({ [ALICE]: [withAttachments('m1', [{ filename: long }])] }), attachmentRoute]);
+    const { isError, data } = await h.call('download_attachment', { account: ALICE, message_id: 'm1', filename: long, save_dir: dir });
+    assert.equal(isError, false, JSON.stringify(data));
+    const saved = String(data['savedTo']).slice(dir.length + 1);
+    assert.ok(saved.length <= 180, `length ${saved.length}`);
+    assert.ok(saved.endsWith('.pdf'), saved);
+    const stem = saved.slice(0, -'.pdf'.length);
+    assert.ok(stem.length > 0);
+    assert.equal(stem.split(family).join(''), '', 'only whole emoji remain');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('reply with is_html takes a text_body for its plain-text part', async () => {
+  h = await startHarness([
+    ...mailboxes({ [ALICE]: [message('m1')] }),
+    on('POST', '/gmail/v1/users/me/messages/send', () => ({ body: { id: 'r1', threadId: 't-m1' } })),
+  ]);
+  const { isError } = await h.call('reply', {
+    account: ALICE,
+    message_id: 'm1',
+    body: '<p>Respuesta <b>HTML</b></p>',
+    is_html: true,
+    text_body: 'Respuesta en texto',
+  });
+  assert.equal(isError, false);
+  const [req] = sent('POST', /\/messages\/send$/);
+  const raw = decodeRaw((req?.json as { raw: string }).raw);
+  assert.match(raw, /multipart\/alternative/);
+  assert.ok(raw.includes(Buffer.from('Respuesta en texto', 'utf8').toString('base64')));
 });
 
 // ---------------------------------------------------------------------------
@@ -617,4 +1001,33 @@ test('list_drafts copes with a draft that has no message, or a message with no h
     { draftId: 'noheaders', messageId: 'm3', threadId: 't3', to: [], subject: null, date: null, snippet: null },
   ]);
   assert.equal(data['skipped'], undefined, 'nothing skipped when every draft was readable');
+});
+
+test('download_attachment keeps long names under the 255-byte limit Linux puts on a file name', async () => {
+  const dir = await scratchDir();
+  const names = [
+    `${'\u{1F468}‍\u{1F469}‍\u{1F467}'.repeat(40)}.pdf`,
+    `${'acentuación-ñandú-'.repeat(30)}.docx`,
+    `${'a'.repeat(400)}.txt`,
+    `${'mezcla-ñ-\u{1F600}-'.repeat(40)}.xlsx`,
+  ];
+  try {
+    h = await startHarness([
+      ...mailboxes({ [ALICE]: [withAttachments('m1', names.map((filename, i) => ({ filename, attachmentId: `att-${i}` })))] }),
+      attachmentRoute,
+    ]);
+    for (const filename of names) {
+      // Twice, so the " (2)" suffix of a taken name has to fit as well.
+      for (let n = 0; n < 2; n++) {
+        const { isError, data } = await h.call('download_attachment', { account: ALICE, message_id: 'm1', filename, save_dir: dir });
+        assert.equal(isError, false, JSON.stringify(data));
+        const saved = String(data['savedTo']).slice(dir.length + 1);
+        assert.ok(Buffer.byteLength(saved, 'utf8') <= 255, `${Buffer.byteLength(saved, 'utf8')} bytes: ${saved}`);
+        assert.ok(saved.endsWith(filename.slice(filename.lastIndexOf('.'))), saved);
+        assert.doesNotMatch(saved, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/, 'no half emoji');
+      }
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

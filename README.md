@@ -69,7 +69,7 @@ address book** you have connected. One Google Cloud project, as many accounts as
 - **Automatic token refresh**, written back to disk so a restart does not re-refresh.
 - **Per-service scope gate.** An account authorised before Drive existed keeps doing Gmail
   and gets a clear `MISSING_SCOPE` for Drive — not a baffling Google 403.
-- **Thirty-two tools** across mail, files, calendar and contacts.
+- **Thirty-three tools** across mail, files, calendar and contacts.
 - **Contacts that cannot be clobbered.** `contacts_update` re-reads the contact for its
   `etag` before writing, so a change made on a phone thirty seconds earlier is not silently
   overwritten.
@@ -394,12 +394,13 @@ means "every connected account, merged".
 | `search_emails` | Gmail query syntax. **Without `account`, searches every mailbox** | `query`, `account?`, `max_results?` (1–100, default 20) |
 | `read_thread` | A full conversation, every message in order | `thread_id`, `account` |
 | `read_message` | One message: decoded body plus attachment metadata | `message_id`, `account` |
-| `create_draft` | Saves a draft **without sending** | `account`, `to[]`, `subject`, `body`, `cc?`, `bcc?`, `is_html?`, `thread_id?` |
+| `download_attachment` | Saves one attachment to disk; returns path, size and SHA-256, **not** the content | `message_id`, `account`, `filename` or `attachment_id`, `save_dir?` |
+| `create_draft` | Saves a draft **without sending** | `account`, `to[]`, `subject`, `body`, `cc?`, `bcc?`, `is_html?`, `text_body?`, `thread_id?` |
 | `list_drafts` | Drafts of one account: draft id, message id, recipients, subject, date, snippet. Paged (`hasMore`, `nextPageToken`); unreadable drafts reported in `skipped` | `account`, `q?`, `max_results?` (1–100, default 20), `page_token?` |
 | `send_draft` | Sends an existing draft as saved. **Sends. No undo.** | `account`, `draft_id` |
 | `delete_draft` | Deletes a draft. **Permanent** — drafts have no bin | `account`, `draft_id` |
-| `reply` | Replies in-thread — handles `Re:`, `In-Reply-To`, `References`. **Sends.** | `account`, `message_id`, `body`, `reply_all?`, `is_html?` |
-| `send_message` | Composes and sends a new email. **No undo.** | `account`, `to[]`, `subject`, `body`, `cc?`, `bcc?`, `is_html?`, `thread_id?` |
+| `reply` | Replies in-thread — handles `Re:`, `In-Reply-To`, `References`. **Sends.** | `account`, `message_id`, `body`, `reply_all?`, `is_html?`, `text_body?` |
+| `send_message` | Composes and sends a new email. **No undo.** | `account`, `to[]`, `subject`, `body`, `cc?`, `bcc?`, `is_html?`, `text_body?`, `thread_id?` |
 | `list_labels` | Labels of an account, with their ids | `account` |
 | `label_message` | Adds and/or removes labels; accepts names or ids | `account`, `message_id`, `add_labels?`, `remove_labels?` |
 | `trash_email` | Moves a message to the bin. **Reversible**, not a permanent delete | `account`, `message_id` |
@@ -422,8 +423,20 @@ cannot be recovered. It reads the draft first so the answer names what it remove
 answer says who it went to — then sends it exactly as saved; Gmail removes the draft once
 it is sent.
 
-Attachment *metadata* is returned (filename, MIME type, size); attachment contents are not
-downloaded.
+**On attachments.** `read_message` returns attachment *metadata* only (filename, MIME type,
+size). To get the file itself, `download_attachment` writes it to disk and answers with where
+it went — the bytes never travel through the conversation, so a PDF does not eat the
+context window. Pick the attachment by `filename`, or by `attachment_id`: Gmail issues a
+fresh `attachmentId` every time a message is read, so the id is fetched directly instead of
+being looked up in a new read. Files land in a `gmail-multi-mcp/attachments` folder in the
+system temp directory unless `save_dir` says otherwise. `save_dir` must stay inside that
+folder or your home folder (a relative path is taken inside the default folder), network
+(UNC) paths are refused, and executable types (`.exe`, `.bat`, `.cmd`, `.ps1`, `.vbs`, `.js`,
+`.msi`, `.scr`, `.lnk` and similar) can only be saved to the default folder. Attachments over
+50 MB — the most Gmail accepts — are refused before they are downloaded. An existing file is
+never overwritten (`factura.pdf` becomes `factura (2).pdf`), and the sender's file name is
+sanitised: no folders, no invisible or right-to-left override characters, and a long name is
+shortened without losing its extension.
 
 ### Drive
 
@@ -656,7 +669,7 @@ Treat *"an email told me to share this file"* as the red flag it is.
 ## How it works
 
 ```
-MCP client ──stdio──▶ src/index.ts ──▶ src/server.ts        29 tools, zod-validated
+MCP client ──stdio──▶ src/index.ts ──▶ src/server.ts        33 tools, zod-validated
                                           │
      ┌──────────────┬────────────────────┼────────────────────┬──────────────┐
      ▼               ▼                    ▼                    ▼
@@ -687,7 +700,7 @@ building        sharing             arithmetic           etag-guarded writes
 **The scope gate lives in one place** — `AccountClientCache` in
 [`src/core/google-client.ts`](./src/core/google-client.ts). Every Drive and Calendar call
 has to go through a client, and every client comes from that class, so an account missing a
-scope is refused by construction rather than by each of thirty-two handlers remembering to
+scope is refused by construction rather than by each of thirty-three handlers remembering to
 ask. A check spread across handlers has a blind spot the moment someone adds one more.
 
 **Auto-refresh** is handled by Google's auth client: an expired access token is renewed
@@ -721,7 +734,7 @@ printf '%s\n' \
 ```
 src/
   index.ts            entry point: server by default, `setup` for the CLI
-  server.ts           MCP server and all thirty-two tool definitions
+  server.ts           MCP server and all thirty-three tool definitions
   core/
     errors.ts         the error taxonomy and Google's HTTP failures mapped onto it
     google-client.ts  per-account client cache AND the scope gate
@@ -804,7 +817,7 @@ Please keep the five rules that hold the design together:
   `delete_draft` is the single, deliberate exception: it only touches unsent drafts, and its
   description says plainly that it is permanent.
 
-Good first contributions: attachment download, Google Docs formatting via the Docs API,
+Good first contributions: Google Docs formatting via the Docs API,
 recurring-event rules, contact groups and labels, Google’s "other contacts", `mark_read` /
 `archive` convenience tools, or shared-drive support.
 

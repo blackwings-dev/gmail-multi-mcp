@@ -5,6 +5,11 @@
  * works with the clean types from `./types.js`.
  */
 
+import { createHash } from 'node:crypto';
+import { mkdir, realpath, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
+
 import { gmail as gmailApi, type gmail_v1 } from '@googleapis/gmail';
 import { GMAIL_SCOPES } from '../auth/oauth.js';
 import { mapWithConcurrency } from '../core/concurrency.js';
@@ -13,6 +18,7 @@ import { AccountClientCache } from '../core/google-client.js';
 import type {
   AccountId,
   AttachmentInfo,
+  DownloadedAttachment,
   DraftDeleteResult,
   DraftListResult,
   DraftResult,
@@ -283,6 +289,33 @@ export async function resolveSender(
   return name ? `${encodeHeader(name)} <${address}>` : address;
 }
 
+/** A readable plain-text version of an HTML body, for the text/plain part of multipart/alternative. */
+export function htmlToPlainAlternative(html: string): string {
+  return html
+    .replace(/<(style|script|head)[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<a\s[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, (_m, href: string, text: string) => {
+      const label = text.replace(/<[^>]+>/g, '').trim();
+      return label && label !== href ? `${label} (${href})` : href;
+    })
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|h[1-6]|li|tr|table)>/gi, '\n\n')
+    .replace(/<li[^>]*>/gi, '- ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function base64Part(text: string): string {
+  return Buffer.from(text, 'utf8').toString('base64').replace(/(.{76})/g, '$1\r\n');
+}
+
 export function buildRawMessage(from: AccountId, message: OutgoingMessage): string {
   if (message.to.length === 0) {
     throw new GmailMcpError('INVALID_ARGUMENT', 'At least one "to" recipient is required.');
@@ -308,14 +341,25 @@ export function buildRawMessage(from: AccountId, message: OutgoingMessage): stri
   if (message.references) headers.push(`References: ${sanitizeHeaderValue(message.references)}`);
 
   headers.push('MIME-Version: 1.0');
+
+  if (message.isHtml === true) {
+    // multipart/alternative: text first, HTML last (clients show the last part they can render).
+    const boundary = `=_alt_${Buffer.from(message.subject + message.body.length).toString('hex').slice(0, 24)}_${message.body.length}`;
+    const text = message.textBody && message.textBody.trim() !== '' ? message.textBody : htmlToPlainAlternative(message.body);
+    headers.push(`Content-Type: multipart/alternative; boundary="${boundary}"`);
+    const parts = [
+      `--${boundary}\r\nContent-Type: text/plain; charset="UTF-8"\r\nContent-Transfer-Encoding: base64\r\n\r\n${base64Part(text)}`,
+      `--${boundary}\r\nContent-Type: text/html; charset="UTF-8"\r\nContent-Transfer-Encoding: base64\r\n\r\n${base64Part(message.body)}`,
+      `--${boundary}--`,
+    ];
+    const raw = `${headers.join('\r\n')}\r\n\r\n${parts.join('\r\n')}\r\n`;
+    return Buffer.from(raw, 'utf8').toString('base64url');
+  }
+
   headers.push(`Content-Type: ${contentType}; charset="UTF-8"`);
   headers.push('Content-Transfer-Encoding: base64');
-
-  const body = Buffer.from(message.body, 'utf8').toString('base64');
   // Gmail accepts long base64 lines, but wrapping keeps the message RFC-clean.
-  const wrapped = body.replace(/(.{76})/g, '$1\r\n');
-
-  const raw = `${headers.join('\r\n')}\r\n\r\n${wrapped}`;
+  const raw = `${headers.join('\r\n')}\r\n\r\n${base64Part(message.body)}`;
   return Buffer.from(raw, 'utf8').toString('base64url');
 }
 
@@ -620,7 +664,7 @@ export async function replyToMessage(
   reference: AccountId,
   messageId: string,
   body: string,
-  options: { replyAll?: boolean; isHtml?: boolean; from?: string } = {},
+  options: { replyAll?: boolean; isHtml?: boolean; from?: string; textBody?: string } = {},
 ): Promise<SendResult> {
   const original = await fetchMessage(reference, messageId);
 
@@ -652,6 +696,7 @@ export async function replyToMessage(
   if (references) outgoing.references = references;
   if (options.isHtml === true) outgoing.isHtml = true;
   if (options.from !== undefined) outgoing.from = options.from;
+  if (options.textBody !== undefined) outgoing.textBody = options.textBody;
 
   return sendMessage(reference, outgoing);
 }
@@ -731,4 +776,286 @@ export function trashMessage(reference: AccountId, messageId: string): Promise<T
 /** Takes a message back out of the bin, restoring its previous labels. */
 export function untrashMessage(reference: AccountId, messageId: string): Promise<TrashResult> {
   return setTrashed(reference, messageId, false);
+}
+
+// ---------------------------------------------------------------------------
+// Attachments
+// ---------------------------------------------------------------------------
+
+/**
+ * Gmail RECEIVES messages up to 50 MB, so no real attachment is larger. Checked
+ * against the size Gmail announces before downloading, and again on the bytes.
+ */
+const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+
+/** Where attachments land when the caller does not say: one folder, outside any project. */
+export const DEFAULT_ATTACHMENT_DIR = join(tmpdir(), 'gmail-multi-mcp', 'attachments');
+
+/**
+ * Extensions that run when double-clicked. They may land in the default folder,
+ * which is out of the way, but not anywhere else: an attachment written straight
+ * into a Startup folder or onto the desktop is how mail becomes malware.
+ */
+const EXECUTABLE_EXTENSIONS = new Set([
+  '.exe', '.bat', '.cmd', '.com', '.ps1', '.psm1', '.psd1', '.vbs', '.vbe', '.js', '.jse',
+  '.wsf', '.wsh', '.msi', '.msp', '.mst', '.scr', '.lnk', '.pif', '.cpl', '.hta', '.jar',
+  '.reg', '.scf', '.url', '.inf', '.msc', '.application', '.appref-ms', '.gadget', '.dll',
+  '.sys', '.sh', '.command', '.app', '.desktop',
+]);
+
+interface AttachmentPart {
+  filename: string;
+  mimeType: string;
+  attachmentId: string | null;
+  /** Small attachments come inline in the message instead of behind an attachment id. */
+  inlineData: string | null;
+  /** The size Gmail announces for the part, in bytes; null when it does not say. */
+  size: number | null;
+}
+
+function collectAttachmentParts(part: gmail_v1.Schema$MessagePart | undefined, out: AttachmentPart[]): void {
+  if (!part) return;
+  if ((part.filename ?? '').length > 0) {
+    out.push({
+      filename: part.filename ?? '',
+      mimeType: part.mimeType || 'application/octet-stream',
+      attachmentId: part.body?.attachmentId ?? null,
+      inlineData: part.body?.data ?? null,
+      size: typeof part.body?.size === 'number' ? part.body.size : null,
+    });
+  }
+  for (const child of part.parts ?? []) collectAttachmentParts(child, out);
+}
+
+/**
+ * Direction overrides, isolates, zero-width and other invisible format characters.
+ * The zero-width joiner (U+200D) is the one exception, and only between two emoji:
+ * there it is what makes a family emoji one picture instead of three people.
+ */
+const INVISIBLE = /[\u00AD\u061C\u180E\u200B\u200C\u200E\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g;
+const STRAY_JOINER = /(?<![\p{Extended_Pictographic}\p{Emoji_Modifier}]\uFE0F?)\u200D|\u200D(?!\p{Extended_Pictographic})/gu;
+
+/**
+ * A file name's budget in UTF-8 BYTES, extension included. Linux and macOS cap a
+ * name at 255 bytes, not characters — an emoji is four — and the rest is left
+ * for the " (2)" a taken name gets.
+ */
+const MAX_FILENAME_BYTES = 200;
+
+/** Cuts to at most `maxBytes` of UTF-8 without splitting a grapheme (an emoji, an accent). */
+function truncateGraphemes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  let out = '';
+  let bytes = 0;
+  for (const { segment } of new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text)) {
+    const size = Buffer.byteLength(segment, 'utf8');
+    if (bytes + size > maxBytes) break;
+    out += segment;
+    bytes += size;
+  }
+  return out;
+}
+
+/**
+ * Turns a sender-supplied name into one that is safe to write: no directories,
+ * no characters Windows refuses, no leading or trailing dots, and no invisible
+ * characters — a right-to-left override (U+202E) is how "factura<RLO>fdp.exe"
+ * passes for a PDF. The sender controls this string, so it is treated as hostile.
+ */
+export function safeFilename(name: string): string {
+  const cleaned = basename(name.replace(INVISIBLE, '').replace(STRAY_JOINER, '').replace(/\\/g, '/'))
+    .replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, '_')
+    .replace(/^[.\s]+/, '')
+    .replace(/[.\s]+$/, '');
+  if (cleaned.length === 0) return 'attachment';
+
+  const dot = cleaned.lastIndexOf('.');
+  const ext = dot > 0 && cleaned.length - dot <= 16 ? cleaned.slice(dot) : '';
+  const stem = ext ? cleaned.slice(0, dot) : cleaned;
+  const kept = truncateGraphemes(stem, MAX_FILENAME_BYTES - Buffer.byteLength(ext, 'utf8')).replace(/[.\s]+$/, '');
+  return kept.length > 0 ? `${kept}${ext}` : `attachment${ext}`;
+}
+
+function isInside(child: string, root: string): boolean {
+  const fold = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const rel = relative(fold(root), fold(child));
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+/**
+ * Where a download may go: the default folder or anything under the user's home.
+ * Relative paths are taken inside the default folder. Network (UNC) paths are
+ * refused outright — writing there can hand the machine's credentials to
+ * whoever runs that share.
+ */
+function resolveSaveDir(saveDir: string | undefined): { dir: string; isDefault: boolean } {
+  if (saveDir === undefined) return { dir: DEFAULT_ATTACHMENT_DIR, isDefault: true };
+  if (/^[\\/]{2}/.test(saveDir)) {
+    throw new GmailMcpError('INVALID_ARGUMENT', `save_dir may not be a network (UNC) path: ${saveDir}`);
+  }
+  const dir = resolve(DEFAULT_ATTACHMENT_DIR, saveDir);
+  if (isInside(dir, DEFAULT_ATTACHMENT_DIR)) return { dir, isDefault: true };
+  if (isInside(dir, homedir())) return { dir, isDefault: false };
+  throw new GmailMcpError(
+    'INVALID_ARGUMENT',
+    `save_dir must be inside the default download folder (${DEFAULT_ATTACHMENT_DIR}) or your home ` +
+      `folder (${homedir()}); "${saveDir}" resolves to ${dir}.`,
+  );
+}
+
+/** Lexical checks can be fooled by a symlink or junction; this re-checks the real path. */
+async function assertRealDirAllowed(dir: string, isDefault: boolean): Promise<void> {
+  const real = await realpath(dir);
+  const roots = isDefault ? [DEFAULT_ATTACHMENT_DIR] : [DEFAULT_ATTACHMENT_DIR, homedir()];
+  for (const root of roots) {
+    const realRoot = await realpath(root).catch(() => root);
+    if (isInside(real, realRoot)) return;
+  }
+  throw new GmailMcpError('INVALID_ARGUMENT', `save_dir leads outside the allowed folders: ${real}`);
+}
+
+function assertNotExecutable(name: string, isDefault: boolean): void {
+  if (isDefault) return;
+  const dot = name.lastIndexOf('.');
+  const ext = dot >= 0 ? name.slice(dot).toLowerCase() : '';
+  if (EXECUTABLE_EXTENSIONS.has(ext)) {
+    throw new GmailMcpError(
+      'INVALID_ARGUMENT',
+      `"${name}" is an executable file type (${ext}); it can only be saved to the default download ` +
+        'folder. Omit save_dir.',
+    );
+  }
+}
+
+function assertSize(size: number | null, filename: string, account: AccountId): void {
+  if (size !== null && size > MAX_ATTACHMENT_BYTES) {
+    throw new GmailMcpError(
+      'INVALID_ARGUMENT',
+      `"${filename}" is ${Math.ceil(size / (1024 * 1024))} MB; the limit is 50 MB, the most Gmail accepts in a message.`,
+      account,
+    );
+  }
+}
+
+/** Writes without ever overwriting: `factura.pdf`, then `factura (2).pdf`, and so on. */
+async function writeUnique(dir: string, name: string, data: Buffer): Promise<string> {
+  const dot = name.lastIndexOf('.');
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : '';
+  for (let n = 1; n < 1000; n++) {
+    const candidate = join(dir, n === 1 ? name : `${stem} (${n})${ext}`);
+    try {
+      await writeFile(candidate, data, { flag: 'wx' });
+      return candidate;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+  }
+  throw new GmailMcpError('API_ERROR', `Too many files called "${name}" in ${dir}.`);
+}
+
+/**
+ * Downloads one attachment to disk and reports where it went.
+ *
+ * By `filename`, the attachment is looked up in the message. By `attachmentId`,
+ * that id is fetched DIRECTLY: Gmail issues new attachment ids every time a
+ * message is read, so an id from an earlier `read_message` rarely matches the
+ * parts of a fresh read — but Gmail still serves it. The part is then only used
+ * to name the file.
+ */
+export async function downloadAttachment(
+  reference: AccountId,
+  messageId: string,
+  options: { filename?: string; attachmentId?: string; saveDir?: string },
+): Promise<DownloadedAttachment> {
+  const { filename, attachmentId, saveDir } = options;
+  if (!filename && !attachmentId) {
+    throw new GmailMcpError('INVALID_ARGUMENT', 'Give either "filename" or "attachment_id".');
+  }
+  // Before any request: a refused folder should cost nothing.
+  const target = resolveSaveDir(saveDir);
+  const { email, api } = await gmailFor(reference);
+
+  const parts: AttachmentPart[] = [];
+  try {
+    const response = await api.users.messages.get({ userId: 'me', id: messageId, format: 'full' });
+    collectAttachmentParts(response.data.payload ?? undefined, parts);
+  } catch (error) {
+    throw mapGmailError(error, email);
+  }
+
+  let byName = filename ? parts.filter((p) => p.filename === filename) : parts;
+  if (byName.length === 0 && filename) {
+    const wanted = filename.toLowerCase();
+    byName = parts.filter((p) => p.filename.toLowerCase() === wanted);
+  }
+
+  let part: AttachmentPart | null;
+  if (attachmentId) {
+    // Exact id match if the id happens to be current; otherwise name it from the
+    // only candidate, or — after the download — from the one whose size matches.
+    part = parts.find((p) => p.attachmentId === attachmentId) ?? (byName.length === 1 ? byName[0]! : null);
+  } else {
+    if (byName.length === 0) {
+      const available = parts.map((p) => p.filename).join(', ') || 'none';
+      throw new GmailMcpError(
+        'NOT_FOUND',
+        `No such attachment in message ${messageId}. Attachments: ${available}.`,
+        email,
+      );
+    }
+    if (byName.length > 1) {
+      throw new GmailMcpError(
+        'INVALID_ARGUMENT',
+        `${byName.length} attachments are called "${filename}". Pass attachment_id (from read_message) to choose one.`,
+        email,
+      );
+    }
+    part = byName[0]!;
+  }
+
+  if (part) {
+    assertSize(part.size, part.filename, email);
+    assertNotExecutable(safeFilename(part.filename), target.isDefault);
+  }
+
+  let encoded = attachmentId ? null : (part?.inlineData ?? null);
+  if (!encoded) {
+    const id = attachmentId ?? part?.attachmentId;
+    if (!id) {
+      throw new GmailMcpError('NOT_FOUND', `"${part?.filename ?? ''}" has no downloadable content.`, email);
+    }
+    try {
+      const response = await api.users.messages.attachments.get({ userId: 'me', messageId, id });
+      assertSize(response.data.size ?? null, part?.filename ?? id, email);
+      encoded = response.data.data ?? '';
+      if (!part) {
+        const size = response.data.size ?? null;
+        const sameSize = byName.filter((p) => p.size !== null && p.size === size);
+        part = sameSize.length === 1 ? sameSize[0]! : null;
+      }
+    } catch (error) {
+      throw mapGmailError(error, email);
+    }
+  }
+
+  const data = Buffer.from(encoded, 'base64url');
+  const name = part?.filename ?? filename ?? 'attachment';
+  assertSize(data.length, name, email);
+  const safeName = safeFilename(name);
+  assertNotExecutable(safeName, target.isDefault);
+
+  await mkdir(target.dir, { recursive: true });
+  await assertRealDirAllowed(target.dir, target.isDefault);
+  const savedTo = await writeUnique(target.dir, safeName, data);
+
+  return {
+    account: email,
+    messageId,
+    filename: name,
+    savedTo,
+    mimeType: part?.mimeType ?? 'application/octet-stream',
+    sizeBytes: data.length,
+    sha256: createHash('sha256').update(data).digest('hex'),
+  };
 }
