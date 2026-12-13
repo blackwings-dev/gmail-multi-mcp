@@ -240,7 +240,13 @@ const composeArgs = {
   body: bodyArg,
   cc: z.array(z.string().min(1)).optional().describe('Carbon-copy recipients.'),
   bcc: z.array(z.string().min(1)).optional().describe('Blind carbon-copy recipients.'),
-  is_html: z.boolean().optional().describe('Send the body as text/html instead of text/plain.'),
+  is_html: z
+    .boolean()
+    .optional()
+    .describe(
+      'Send the body as HTML. It goes out as multipart/alternative with a plain-text part: ' +
+        'text_body if given, otherwise derived from the HTML.',
+    ),
   thread_id: z
     .string()
     .optional()
@@ -485,8 +491,12 @@ export function createMcpServer(): McpServer {
       description:
         'Save one attachment of a message to disk and return where it went, its size and ' +
         'its SHA-256. The content is not returned: open the saved file if you need it. ' +
-        'Pick the attachment by "filename" (as read_message lists it); use "attachment_id" ' +
-        'only when two attachments share a name. Never overwrites: a taken name gets " (2)".',
+        'Pick the attachment by "filename" (as read_message lists it), or by "attachment_id" ' +
+        '(fetched directly, so an id from an earlier read_message still works). Never ' +
+        'overwrites: a taken name gets " (2)". Files over 50 MB are refused. save_dir must be ' +
+        'inside the default folder or the user home folder (relative paths go inside the ' +
+        'default folder); network (UNC) paths are refused, and executable file types ' +
+        '(.exe, .bat, .ps1, .js, .lnk...) can only go to the default folder.',
       inputSchema: {
         message_id: z.string().min(1).describe('Message id, as returned by search_emails.'),
         account: accountArg,
@@ -495,12 +505,15 @@ export function createMcpServer(): McpServer {
           .string()
           .min(1)
           .optional()
-          .describe('Attachment id from read_message. Only needed when two attachments share a name.'),
+          .describe('Attachment id from read_message. Fetched as given, even if Gmail has since re-issued the ids.'),
         save_dir: z
           .string()
           .min(1)
           .optional()
-          .describe('Folder to save into. Defaults to a gmail-multi-mcp folder in the system temp directory.'),
+          .describe(
+            'Folder to save into, inside the user home folder. Defaults to a gmail-multi-mcp folder ' +
+              'in the system temp directory; a relative path is taken inside that folder.',
+          ),
       },
       annotations: {
         readOnlyHint: false,
@@ -677,7 +690,14 @@ export function createMcpServer(): McpServer {
           .boolean()
           .optional()
           .describe('Also copy everyone in the original Cc. Defaults to false.'),
-        is_html: z.boolean().optional().describe('Send the body as text/html.'),
+        is_html: z
+          .boolean()
+          .optional()
+          .describe(
+            'Send the body as HTML, as multipart/alternative with a plain-text part: ' +
+              'text_body if given, otherwise derived from the HTML.',
+          ),
+        text_body: textBodyArg,
         from: fromArg,
       },
       annotations: {
@@ -694,6 +714,7 @@ export function createMcpServer(): McpServer {
         body,
         reply_all,
         is_html,
+        text_body,
         from,
       }: {
         account: string;
@@ -701,11 +722,13 @@ export function createMcpServer(): McpServer {
         body: string;
         reply_all?: boolean;
         is_html?: boolean;
+        text_body?: string;
         from?: string;
       }) => {
-        const options: { replyAll?: boolean; isHtml?: boolean; from?: string } = {};
+        const options: { replyAll?: boolean; isHtml?: boolean; from?: string; textBody?: string } = {};
         if (reply_all !== undefined) options.replyAll = reply_all;
         if (is_html !== undefined) options.isHtml = is_html;
+        if (text_body !== undefined) options.textBody = text_body;
         if (from !== undefined) options.from = from;
         return ok(await replyToMessage(account, message_id, body, options));
       },
