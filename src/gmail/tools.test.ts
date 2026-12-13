@@ -1002,3 +1002,32 @@ test('list_drafts copes with a draft that has no message, or a message with no h
   ]);
   assert.equal(data['skipped'], undefined, 'nothing skipped when every draft was readable');
 });
+
+test('download_attachment keeps long names under the 255-byte limit Linux puts on a file name', async () => {
+  const dir = await scratchDir();
+  const names = [
+    `${'\u{1F468}‍\u{1F469}‍\u{1F467}'.repeat(40)}.pdf`,
+    `${'acentuación-ñandú-'.repeat(30)}.docx`,
+    `${'a'.repeat(400)}.txt`,
+    `${'mezcla-ñ-\u{1F600}-'.repeat(40)}.xlsx`,
+  ];
+  try {
+    h = await startHarness([
+      ...mailboxes({ [ALICE]: [withAttachments('m1', names.map((filename, i) => ({ filename, attachmentId: `att-${i}` })))] }),
+      attachmentRoute,
+    ]);
+    for (const filename of names) {
+      // Twice, so the " (2)" suffix of a taken name has to fit as well.
+      for (let n = 0; n < 2; n++) {
+        const { isError, data } = await h.call('download_attachment', { account: ALICE, message_id: 'm1', filename, save_dir: dir });
+        assert.equal(isError, false, JSON.stringify(data));
+        const saved = String(data['savedTo']).slice(dir.length + 1);
+        assert.ok(Buffer.byteLength(saved, 'utf8') <= 255, `${Buffer.byteLength(saved, 'utf8')} bytes: ${saved}`);
+        assert.ok(saved.endsWith(filename.slice(filename.lastIndexOf('.'))), saved);
+        assert.doesNotMatch(saved, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/, 'no half emoji');
+      }
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

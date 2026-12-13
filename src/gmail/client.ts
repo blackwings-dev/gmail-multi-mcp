@@ -835,15 +835,23 @@ function collectAttachmentParts(part: gmail_v1.Schema$MessagePart | undefined, o
 const INVISIBLE = /[\u00AD\u061C\u180E\u200B\u200C\u200E\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g;
 const STRAY_JOINER = /(?<![\p{Extended_Pictographic}\p{Emoji_Modifier}]\uFE0F?)\u200D|\u200D(?!\p{Extended_Pictographic})/gu;
 
-const MAX_FILENAME_LENGTH = 180;
+/**
+ * A file name's budget in UTF-8 BYTES, extension included. Linux and macOS cap a
+ * name at 255 bytes, not characters — an emoji is four — and the rest is left
+ * for the " (2)" a taken name gets.
+ */
+const MAX_FILENAME_BYTES = 200;
 
-/** Cuts to at most `max` UTF-16 units without splitting a grapheme (an emoji, an accent). */
-function truncateGraphemes(text: string, max: number): string {
-  if (text.length <= max) return text;
+/** Cuts to at most `maxBytes` of UTF-8 without splitting a grapheme (an emoji, an accent). */
+function truncateGraphemes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
   let out = '';
+  let bytes = 0;
   for (const { segment } of new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text)) {
-    if (out.length + segment.length > max) break;
+    const size = Buffer.byteLength(segment, 'utf8');
+    if (bytes + size > maxBytes) break;
     out += segment;
+    bytes += size;
   }
   return out;
 }
@@ -864,7 +872,7 @@ export function safeFilename(name: string): string {
   const dot = cleaned.lastIndexOf('.');
   const ext = dot > 0 && cleaned.length - dot <= 16 ? cleaned.slice(dot) : '';
   const stem = ext ? cleaned.slice(0, dot) : cleaned;
-  const kept = truncateGraphemes(stem, MAX_FILENAME_LENGTH - ext.length).replace(/[.\s]+$/, '');
+  const kept = truncateGraphemes(stem, MAX_FILENAME_BYTES - Buffer.byteLength(ext, 'utf8')).replace(/[.\s]+$/, '');
   return kept.length > 0 ? `${kept}${ext}` : `attachment${ext}`;
 }
 
