@@ -7,12 +7,17 @@
 
 import { gmail as gmailApi, type gmail_v1 } from '@googleapis/gmail';
 import { GMAIL_SCOPES } from '../auth/oauth.js';
+import { mapWithConcurrency } from '../core/concurrency.js';
 import { mapGoogleError } from '../core/errors.js';
 import { AccountClientCache } from '../core/google-client.js';
 import type {
   AccountId,
   AttachmentInfo,
+  DraftDeleteResult,
+  DraftListResult,
   DraftResult,
+  DraftSendResult,
+  DraftSummary,
   EmailMessage,
   EmailSummary,
   LabelInfo,
@@ -460,6 +465,98 @@ export async function createDraft(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Drafts: list, delete, send
+// ---------------------------------------------------------------------------
+
+/** Gmail allows 500; this is a context-window limit, not an API one. */
+const MAX_DRAFTS = 100;
+const DEFAULT_DRAFTS = 20;
+
+/** `drafts.list` returns bare ids, so each draft costs a second request. */
+const DRAFT_CONCURRENCY = 6;
+
+function summarizeDraft(draft: gmail_v1.Schema$Draft): DraftSummary {
+  const message = draft.message ?? {};
+  const headers = message.payload?.headers ?? undefined;
+  return {
+    draftId: draft.id ?? '',
+    messageId: message.id ?? '',
+    threadId: message.threadId ?? '',
+    to: splitAddresses(headerValue(headers, 'To')),
+    subject: headerValue(headers, 'Subject'),
+    date: headerValue(headers, 'Date'),
+    snippet: message.snippet ?? null,
+  };
+}
+
+/** Headers only: a draft is identified by who it is for and what it is about. */
+async function getDraftSummary(api: gmail_v1.Gmail, draftId: string): Promise<DraftSummary> {
+  const response = await api.users.drafts.get({ userId: 'me', id: draftId, format: 'metadata' });
+  return summarizeDraft(response.data);
+}
+
+/** Lists one account's drafts, newest first as Gmail returns them. */
+export async function listDrafts(
+  reference: AccountId,
+  options: { maxResults?: number; query?: string } = {},
+): Promise<DraftListResult> {
+  const { email, api } = await gmailFor(reference);
+  const limit = Math.min(Math.max(Math.floor(options.maxResults ?? DEFAULT_DRAFTS), 1), MAX_DRAFTS);
+  const query = options.query && options.query.length > 0 ? options.query : null;
+
+  try {
+    const listed = await api.users.drafts.list({
+      userId: 'me',
+      maxResults: limit,
+      ...(query !== null ? { q: query } : {}),
+    });
+    const ids = (listed.data.drafts ?? [])
+      .map((d) => d.id)
+      .filter((id): id is string => typeof id === 'string');
+
+    const drafts = await mapWithConcurrency(ids, DRAFT_CONCURRENCY, (id) => getDraftSummary(api, id));
+    return { account: email, query, totalResults: drafts.length, drafts };
+  } catch (error) {
+    throw mapGmailError(error, email);
+  }
+}
+
+/**
+ * Deletes a draft PERMANENTLY.
+ *
+ * Unlike a message, a draft has no bin: `users.drafts.delete` removes it at
+ * once and for good. It is read first so the answer names what was deleted —
+ * and so an id that does not exist fails before anything is touched.
+ */
+export async function deleteDraft(reference: AccountId, draftId: string): Promise<DraftDeleteResult> {
+  const { email, api } = await gmailFor(reference);
+  try {
+    const summary = await getDraftSummary(api, draftId);
+    await api.users.drafts.delete({ userId: 'me', id: draftId });
+    return { account: email, deleted: true, ...summary, draftId: summary.draftId || draftId };
+  } catch (error) {
+    throw mapGmailError(error, email);
+  }
+}
+
+/** Sends an existing draft as it is saved. Gmail removes the draft once it is sent. */
+export async function sendDraft(reference: AccountId, draftId: string): Promise<DraftSendResult> {
+  const { email, api } = await gmailFor(reference);
+  try {
+    const response = await api.users.drafts.send({ userId: 'me', requestBody: { id: draftId } });
+    return {
+      account: email,
+      draftId,
+      id: response.data.id ?? '',
+      threadId: response.data.threadId ?? '',
+      labelIds: response.data.labelIds ?? [],
+    };
+  } catch (error) {
+    throw mapGmailError(error, email);
+  }
+}
+
 export async function sendMessage(
   reference: AccountId,
   message: OutgoingMessage,
@@ -551,7 +648,7 @@ export async function probeAccount(reference: AccountId): Promise<{
  *
  * ⚠️ "Not permanent" deserves a footnote: Gmail empties the bin on its own
  * after 30 days, so trashing is reversible for a month and then it is not.
- * There is deliberately no permanent-delete tool here — `users.messages.delete`
+ * There is deliberately no permanent-delete tool for messages — `users.messages.delete`
  * needs the full-mailbox scope this server does not request, and an
  * unrecoverable action does not belong behind an agent.
  *

@@ -69,13 +69,14 @@ address book** you have connected. One Google Cloud project, as many accounts as
 - **Automatic token refresh**, written back to disk so a restart does not re-refresh.
 - **Per-service scope gate.** An account authorised before Drive existed keeps doing Gmail
   and gets a clear `MISSING_SCOPE` for Drive — not a baffling Google 403.
-- **Twenty-nine tools** across mail, files, calendar and contacts.
+- **Thirty-two tools** across mail, files, calendar and contacts.
 - **Contacts that cannot be clobbered.** `contacts_update` re-reads the contact for its
   `etag` before writing, so a change made on a phone thirty seconds earlier is not silently
   overwritten.
 - **Cannot permanently delete email.** `trash_email` moves a message to the bin and
-  `untrash_email` brings it back. There is no permanent-delete tool: it would need a scope
-  this server does not request, and an unrecoverable action does not belong behind an agent.
+  `untrash_email` brings it back. There is no permanent-delete tool for messages: it would
+  need a scope this server does not request. The one exception is your own **drafts** —
+  `delete_draft` removes a draft for good, and says so.
 - **Strict TypeScript**, no `any`, and a dependency list you can read in one glance.
 
 ---
@@ -181,7 +182,7 @@ This server asks for four scopes:
 
 | Scope | What it buys | Google's tier |
 |---|---|---|
-| `.../auth/gmail.modify` | Read, draft, send, label. **Not** permanent deletion. | Restricted |
+| `.../auth/gmail.modify` | Read, draft, send, label. **Not** permanent deletion of messages (drafts excepted). | Restricted |
 | `.../auth/drive` | Full access to the user's files. | Restricted |
 | `.../auth/calendar` | Read and write events, and free/busy. | Sensitive |
 | `.../auth/contacts` | Read and write the account’s own contacts. | Sensitive |
@@ -366,12 +367,12 @@ Ask in natural language. A few that exercise different corners:
 
 Habits worth having:
 
-- Ask for a **draft** unless you really want the mail sent. `reply` and `send_message` go
-  out immediately and there is no undo.
+- Ask for a **draft** unless you really want the mail sent. `reply`, `send_message` and
+  `send_draft` go out immediately and there is no undo.
 - Name the account (*"in my work account"*) when you mean one; leave it out when you want
   all of them.
-- `calendar_delete_event` and `drive_share` are the two that change things you cannot take
-  back from here. Be explicit with them.
+- `calendar_delete_event`, `delete_draft` and `drive_share` are the ones that change things
+  you cannot take back from here. Be explicit with them.
 
 ---
 
@@ -394,6 +395,9 @@ means "every connected account, merged".
 | `read_thread` | A full conversation, every message in order | `thread_id`, `account` |
 | `read_message` | One message: decoded body plus attachment metadata | `message_id`, `account` |
 | `create_draft` | Saves a draft **without sending** | `account`, `to[]`, `subject`, `body`, `cc?`, `bcc?`, `is_html?`, `thread_id?` |
+| `list_drafts` | Drafts of one account: draft id, message id, recipients, subject, date, snippet | `account`, `q?`, `max_results?` (1–100, default 20) |
+| `send_draft` | Sends an existing draft as saved. **Sends. No undo.** | `account`, `draft_id` |
+| `delete_draft` | Deletes a draft. **Permanent** — drafts have no bin | `account`, `draft_id` |
 | `reply` | Replies in-thread — handles `Re:`, `In-Reply-To`, `References`. **Sends.** | `account`, `message_id`, `body`, `reply_all?`, `is_html?` |
 | `send_message` | Composes and sends a new email. **No undo.** | `account`, `to[]`, `subject`, `body`, `cc?`, `bcc?`, `is_html?`, `thread_id?` |
 | `list_labels` | Labels of an account, with their ids | `account` |
@@ -408,8 +412,13 @@ Useful system labels for `label_message`: `UNREAD` (remove it to mark as read), 
 same thing less clearly. Neither is a permanent delete — but "not permanent" deserves its
 footnote: **Gmail empties the bin by itself after about 30 days**, so a trashed message is
 recoverable for a month and then it is gone. `search_emails` with `in:trash` shows what is
-still in there. **There is no permanent-delete tool at all**: `users.messages.delete` needs
-the full-mailbox scope this server deliberately does not request.
+still in there. **There is no permanent-delete tool for messages**: `users.messages.delete`
+needs the full-mailbox scope this server deliberately does not request.
+
+**On drafts.** Drafts are the exception. `delete_draft` uses `users.drafts.delete`, which
+`gmail.modify` allows, and it is **permanent**: a deleted draft does not go to the bin and
+cannot be recovered. It reads the draft first so the answer names what it removed.
+`send_draft` sends a draft exactly as saved, and Gmail removes the draft once it is sent.
 
 Attachment *metadata* is returned (filename, MIME type, size); attachment contents are not
 downloaded.
@@ -610,7 +619,8 @@ reported there rather than silently skipped.
   down as soon as the code arrives.
 - **Header injection blocked.** CR/LF is stripped from every outgoing mail header, so a
   crafted subject or recipient cannot inject extra headers.
-- **No permanent mail deletion.** The Gmail scope cannot do it and no tool offers it.
+- **No permanent mail deletion.** The Gmail scope cannot do it and no tool offers it. The
+  only permanent delete is `delete_draft`, for your own unsent drafts.
 - **About the client secret:** for **Desktop app** clients Google does not treat it as
   confidential — an installed application cannot keep a secret, which is why this flow is
   designed not to depend on one. Keep it out of your repository anyway.
@@ -633,8 +643,8 @@ instead is make the dangerous steps **loud and deliberate**:
   ownership transfer, and requires `type: "anyone"` **spelled out** to create a public
   link.
 - `drive_upload` will not read a local file unless given an explicit `local_path`.
-- `calendar_delete_event` is annotated as destructive and reads the event first so the
-  answer says what it removed.
+- `calendar_delete_event` and `delete_draft` are annotated as destructive and read their
+  target first so the answer says what they removed.
 
 Use an MCP client that asks before running write tools, and read what it is about to do.
 Treat *"an email told me to share this file"* as the red flag it is.
@@ -675,7 +685,7 @@ building        sharing             arithmetic           etag-guarded writes
 **The scope gate lives in one place** — `AccountClientCache` in
 [`src/core/google-client.ts`](./src/core/google-client.ts). Every Drive and Calendar call
 has to go through a client, and every client comes from that class, so an account missing a
-scope is refused by construction rather than by each of twenty-eight handlers remembering to
+scope is refused by construction rather than by each of thirty-two handlers remembering to
 ask. A check spread across handlers has a blind spot the moment someone adds one more.
 
 **Auto-refresh** is handled by Google's auth client: an expired access token is renewed
@@ -709,7 +719,7 @@ printf '%s\n' \
 ```
 src/
   index.ts            entry point: server by default, `setup` for the CLI
-  server.ts           MCP server and all twenty-eight tool definitions
+  server.ts           MCP server and all thirty-two tool definitions
   core/
     errors.ts         the error taxonomy and Google's HTTP failures mapped onto it
     google-client.ts  per-account client cache AND the scope gate
@@ -786,9 +796,11 @@ Please keep the five rules that hold the design together:
   A client built any other way skips it.
 - **Cross-account operations report their failures.** Never return a shorter list and stay
   quiet about the account that did not answer.
-- **Nothing unrecoverable.** `trash_email` is reversible; a permanent-delete counterpart is
-  not, and does not belong behind an agent. The Gmail scope this server requests cannot do
-  it, and that is the point — do not widen the scope to add one.
+- **Nothing unrecoverable for messages.** `trash_email` is reversible; a permanent-delete
+  counterpart is not, and does not belong behind an agent. The Gmail scope this server
+  requests cannot do it, and that is the point — do not widen the scope to add one.
+  `delete_draft` is the single, deliberate exception: it only touches unsent drafts, and its
+  description says plainly that it is permanent.
 
 Good first contributions: attachment download, Google Docs formatting via the Docs API,
 recurring-event rules, contact groups and labels, Google’s "other contacts", `mark_read` /

@@ -413,3 +413,121 @@ test('untrash_email restores the message', async () => {
   const { data } = await h.call('untrash_email', { account: ALICE, message_id: 'm1' });
   assert.equal(data['trashed'], false);
 });
+
+// ---------------------------------------------------------------------------
+// Drafts: list, delete, send
+// ---------------------------------------------------------------------------
+
+/** Each account's drafts: list returns their ids, get returns the draft with its message. */
+function draftBoxes(boxes: Record<string, { id: string; message: Record<string, unknown> }[]>): Route[] {
+  return [
+    on('GET', '/gmail/v1/users/me/drafts', (req) => {
+      const box = boxes[req.account ?? ''];
+      if (!box) return { status: 401, body: { error: { code: 401, message: 'Invalid Credentials' } } };
+      return {
+        body: {
+          drafts: box.map((d) => ({ id: d.id, message: { id: d.message['id'], threadId: d.message['threadId'] } })),
+          resultSizeEstimate: box.length,
+        },
+      };
+    }),
+    on('GET', /^\/gmail\/v1\/users\/me\/drafts\/[^/]+$/, (req) => {
+      const id = req.url.pathname.split('/').pop();
+      const found = boxes[req.account ?? '']?.find((d) => d.id === id);
+      return found ? { body: found } : { status: 404, body: { error: { code: 404, message: 'Not Found' } } };
+    }),
+  ];
+}
+
+const DRAFT_D1 = {
+  id: 'd1',
+  message: message('m1', { to: 'Ana <ana@cliente.es>, socio@cliente.es', subject: 'Presupuesto', labels: ['DRAFT'] }),
+};
+
+test('list_drafts returns id, message id, to, subject, date and snippet, from the named account only', async () => {
+  h = await startHarness(draftBoxes({ [BOB]: [DRAFT_D1], [ALICE]: [] }));
+  const { isError, data } = await h.call('list_drafts', { account: BOB, max_results: 5, q: 'subject:Presupuesto' });
+  assert.equal(isError, false);
+  assert.equal(data['account'], BOB);
+  assert.equal(data['totalResults'], 1);
+  const [draft] = data['drafts'] as Record<string, unknown>[];
+  assert.equal(draft?.['draftId'], 'd1');
+  assert.equal(draft?.['messageId'], 'm1');
+  assert.equal(draft?.['threadId'], 't-m1');
+  assert.deepEqual(draft?.['to'], ['Ana <ana@cliente.es>', 'socio@cliente.es']);
+  assert.equal(draft?.['subject'], 'Presupuesto');
+  assert.equal(draft?.['date'], new Date(1_760_000_000_000).toUTCString());
+  assert.equal(draft?.['snippet'], 'snippet m1');
+
+  const [list] = sent('GET', /\/drafts$/);
+  assert.equal(list?.account, BOB, 'signed by the account that was asked for');
+  assert.equal(list?.url.searchParams.get('maxResults'), '5');
+  assert.equal(list?.url.searchParams.get('q'), 'subject:Presupuesto');
+  assert.ok(requests.every((r) => r.method === 'GET'), 'listing never writes');
+});
+
+test('list_drafts with no drafts answers an empty list, and omits q when not given', async () => {
+  h = await startHarness(draftBoxes({ [ALICE]: [] }));
+  const { isError, data } = await h.call('list_drafts', { account: ALICE });
+  assert.equal(isError, false);
+  assert.equal(data['totalResults'], 0);
+  assert.deepEqual(data['drafts'], []);
+  const [list] = sent('GET', /\/drafts$/);
+  assert.equal(list?.url.searchParams.get('q'), null);
+  assert.equal(list?.url.searchParams.get('maxResults'), '20');
+});
+
+test('list_drafts requires an account', async () => {
+  h = await startHarness([]);
+  const { isError } = await h.call('list_drafts', {});
+  assert.equal(isError, true);
+  assert.equal(requests.length, 0);
+});
+
+test('delete_draft deletes for good, says which draft it was, and never sends', async () => {
+  h = await startHarness([
+    ...draftBoxes({ [ALICE]: [DRAFT_D1] }),
+    on('DELETE', '/gmail/v1/users/me/drafts/d1', () => ({ status: 204 })),
+  ]);
+  const { isError, data } = await h.call('delete_draft', { account: ALICE, draft_id: 'd1' });
+  assert.equal(isError, false);
+  assert.equal(data['draftId'], 'd1');
+  assert.equal(data['deleted'], true);
+  assert.equal(data['subject'], 'Presupuesto');
+  assert.deepEqual(data['to'], ['Ana <ana@cliente.es>', 'socio@cliente.es']);
+  assert.equal(sent('DELETE', /\/drafts\/d1$/).length, 1);
+  assert.equal(sent('POST', /\/send$/).length, 0);
+});
+
+test('delete_draft with an unknown draft fails and deletes nothing', async () => {
+  h = await startHarness(draftBoxes({ [ALICE]: [] }));
+  const { isError } = await h.call('delete_draft', { account: ALICE, draft_id: 'nope' });
+  assert.equal(isError, true);
+  assert.equal(requests.filter((r) => r.method === 'DELETE').length, 0);
+});
+
+test('send_draft sends that draft through drafts.send and nothing else', async () => {
+  h = await startHarness([
+    on('POST', '/gmail/v1/users/me/drafts/send', () => ({ body: { id: 'm1', threadId: 't-m1', labelIds: ['SENT'] } })),
+  ]);
+  const { isError, data } = await h.call('send_draft', { account: ALICE, draft_id: 'd1' });
+  assert.equal(isError, false);
+  assert.equal(data['account'], ALICE);
+  assert.equal(data['draftId'], 'd1');
+  assert.equal(data['id'], 'm1');
+  assert.equal(data['threadId'], 't-m1');
+  assert.deepEqual(data['labelIds'], ['SENT']);
+
+  const [req] = sent('POST', /\/drafts\/send$/);
+  assert.equal(req?.account, ALICE);
+  assert.deepEqual(req?.json, { id: 'd1' });
+  assert.equal(sent('POST', /\/messages\/send$/).length, 0, 'never composes a new message');
+});
+
+test('send_draft with an unknown draft reports the error', async () => {
+  h = await startHarness([
+    on('POST', '/gmail/v1/users/me/drafts/send', () => ({ status: 404, body: { error: { code: 404, message: 'Not Found' } } })),
+  ]);
+  const { isError } = await h.call('send_draft', { account: ALICE, draft_id: 'nope' });
+  assert.equal(isError, true);
+});
