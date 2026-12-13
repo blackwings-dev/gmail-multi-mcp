@@ -491,7 +491,9 @@ export function createMcpServer(): McpServer {
       description:
         'List the drafts of one account: draft id, message id, recipients, subject, date ' +
         'and a snippet. Use the draft id with send_draft or delete_draft. Optionally ' +
-        'filter with Gmail query syntax, as in the Gmail search box.',
+        'filter with Gmail query syntax, as in the Gmail search box. When "hasMore" is ' +
+        'true, pass "nextPageToken" as page_token for the next page. Drafts that could ' +
+        'not be read are listed in "skipped" rather than failing the whole list.',
       inputSchema: {
         account: accountArg,
         q: z
@@ -505,6 +507,11 @@ export function createMcpServer(): McpServer {
           .max(100)
           .optional()
           .describe('Maximum drafts to return. Default 20.'),
+        page_token: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('The nextPageToken of a previous list_drafts call, to get the next page.'),
       },
       annotations: {
         readOnlyHint: true,
@@ -514,10 +521,21 @@ export function createMcpServer(): McpServer {
       },
     },
     guard(
-      async ({ account, q, max_results }: { account: string; q?: string; max_results?: number }) => {
-        const options: { maxResults?: number; query?: string } = {};
+      async ({
+        account,
+        q,
+        max_results,
+        page_token,
+      }: {
+        account: string;
+        q?: string;
+        max_results?: number;
+        page_token?: string;
+      }) => {
+        const options: { maxResults?: number; query?: string; pageToken?: string } = {};
         if (max_results !== undefined) options.maxResults = max_results;
         if (q !== undefined) options.query = q;
+        if (page_token !== undefined) options.pageToken = page_token;
         return ok(await listDrafts(account, options));
       },
     ),
@@ -555,8 +573,9 @@ export function createMcpServer(): McpServer {
       title: 'Send a draft',
       description:
         'SEND an existing draft immediately, exactly as it is saved. There is no undo. ' +
-        'Gmail removes the draft once it is sent. If the user has not clearly asked for ' +
-        'it to be sent, do not call this.',
+        'Gmail removes the draft once it is sent. The draft is read first, so an unknown ' +
+        'id fails without sending and the answer says who it went to. If the user has ' +
+        'not clearly asked for it to be sent, do not call this.',
       inputSchema: {
         account: accountArg,
         draft_id: z.string().min(1).describe('Draft to send, as returned by list_drafts.'),

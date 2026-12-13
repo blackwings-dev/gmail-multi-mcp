@@ -203,6 +203,12 @@ export interface DraftListResult {
   query: string | null;
   totalResults: number;
   drafts: DraftSummary[];
+  /** True when Gmail has more drafts beyond this page. */
+  hasMore: boolean;
+  /** Pass as `page_token` to get the next page; null on the last one. */
+  nextPageToken: string | null;
+  /** Only present when some drafts were listed but could not be read. */
+  skipped?: { draftId: string; code: string; error: string }[];
 }
 
 /**
@@ -216,9 +222,11 @@ export interface DraftDeleteResult extends DraftSummary {
   deleted: true;
 }
 
-/** What `send_draft` answers: the sent message, plus the draft it came from. */
+/** What `send_draft` answers: the sent message, the draft it came from, and who it went to. */
 export interface DraftSendResult extends SendResult {
   draftId: string;
+  to: string[];
+  subject: string | null;
 }
 
 /** Payload shared by `create_draft`, `send_message` and `reply`. */

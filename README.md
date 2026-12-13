@@ -395,7 +395,7 @@ means "every connected account, merged".
 | `read_thread` | A full conversation, every message in order | `thread_id`, `account` |
 | `read_message` | One message: decoded body plus attachment metadata | `message_id`, `account` |
 | `create_draft` | Saves a draft **without sending** | `account`, `to[]`, `subject`, `body`, `cc?`, `bcc?`, `is_html?`, `thread_id?` |
-| `list_drafts` | Drafts of one account: draft id, message id, recipients, subject, date, snippet | `account`, `q?`, `max_results?` (1–100, default 20) |
+| `list_drafts` | Drafts of one account: draft id, message id, recipients, subject, date, snippet. Paged (`hasMore`, `nextPageToken`); unreadable drafts reported in `skipped` | `account`, `q?`, `max_results?` (1–100, default 20), `page_token?` |
 | `send_draft` | Sends an existing draft as saved. **Sends. No undo.** | `account`, `draft_id` |
 | `delete_draft` | Deletes a draft. **Permanent** — drafts have no bin | `account`, `draft_id` |
 | `reply` | Replies in-thread — handles `Re:`, `In-Reply-To`, `References`. **Sends.** | `account`, `message_id`, `body`, `reply_all?`, `is_html?` |
@@ -418,7 +418,9 @@ needs the full-mailbox scope this server deliberately does not request.
 **On drafts.** Drafts are the exception. `delete_draft` uses `users.drafts.delete`, which
 `gmail.modify` allows, and it is **permanent**: a deleted draft does not go to the bin and
 cannot be recovered. It reads the draft first so the answer names what it removed.
-`send_draft` sends a draft exactly as saved, and Gmail removes the draft once it is sent.
+`send_draft` reads the draft first too — an unknown id fails before anything is sent, and the
+answer says who it went to — then sends it exactly as saved; Gmail removes the draft once
+it is sent.
 
 Attachment *metadata* is returned (filename, MIME type, size); attachment contents are not
 downloaded.

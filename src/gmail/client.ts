@@ -499,7 +499,7 @@ async function getDraftSummary(api: gmail_v1.Gmail, draftId: string): Promise<Dr
 /** Lists one account's drafts, newest first as Gmail returns them. */
 export async function listDrafts(
   reference: AccountId,
-  options: { maxResults?: number; query?: string } = {},
+  options: { maxResults?: number; query?: string; pageToken?: string } = {},
 ): Promise<DraftListResult> {
   const { email, api } = await gmailFor(reference);
   const limit = Math.min(Math.max(Math.floor(options.maxResults ?? DEFAULT_DRAFTS), 1), MAX_DRAFTS);
@@ -510,13 +510,35 @@ export async function listDrafts(
       userId: 'me',
       maxResults: limit,
       ...(query !== null ? { q: query } : {}),
+      ...(options.pageToken ? { pageToken: options.pageToken } : {}),
     });
     const ids = (listed.data.drafts ?? [])
       .map((d) => d.id)
       .filter((id): id is string => typeof id === 'string');
 
-    const drafts = await mapWithConcurrency(ids, DRAFT_CONCURRENCY, (id) => getDraftSummary(api, id));
-    return { account: email, query, totalResults: drafts.length, drafts };
+    // One unreadable draft (deleted meanwhile, or rate-limited) must not sink the
+    // whole page: it is skipped and named, never silently dropped.
+    const outcomes = await mapWithConcurrency(ids, DRAFT_CONCURRENCY, async (id) => {
+      try {
+        return { ok: true as const, summary: await getDraftSummary(api, id) };
+      } catch (error) {
+        const mapped = mapGmailError(error, email);
+        return { ok: false as const, skip: { draftId: id, code: mapped.code, error: mapped.message } };
+      }
+    });
+
+    const drafts = outcomes.flatMap((o) => (o.ok ? [o.summary] : []));
+    const skipped = outcomes.flatMap((o) => (o.ok ? [] : [o.skip]));
+    const nextPageToken = listed.data.nextPageToken ?? null;
+    return {
+      account: email,
+      query,
+      totalResults: drafts.length,
+      drafts,
+      hasMore: nextPageToken !== null,
+      nextPageToken,
+      ...(skipped.length > 0 ? { skipped } : {}),
+    };
   } catch (error) {
     throw mapGmailError(error, email);
   }
@@ -540,14 +562,22 @@ export async function deleteDraft(reference: AccountId, draftId: string): Promis
   }
 }
 
-/** Sends an existing draft as it is saved. Gmail removes the draft once it is sent. */
+/**
+ * Sends an existing draft as it is saved. Gmail removes the draft once it is sent.
+ *
+ * Read first, like a delete: the answer says who the mail went to, and an id
+ * that does not exist fails before the send is ever attempted.
+ */
 export async function sendDraft(reference: AccountId, draftId: string): Promise<DraftSendResult> {
   const { email, api } = await gmailFor(reference);
   try {
+    const summary = await getDraftSummary(api, draftId);
     const response = await api.users.drafts.send({ userId: 'me', requestBody: { id: draftId } });
     return {
       account: email,
       draftId,
+      to: summary.to,
+      subject: summary.subject,
       id: response.data.id ?? '',
       threadId: response.data.threadId ?? '',
       labelIds: response.data.labelIds ?? [],
